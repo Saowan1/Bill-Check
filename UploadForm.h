@@ -11,6 +11,7 @@ namespace ReceiptOCR {
     Label^ afterStatus;
     ComboBox^ modeBox;
     Button^ fullImageButton;
+    Button^ nextButton;
 
     array<Byte>^ sourceBytes;
     array<Byte>^ processedPngBytes;
@@ -91,7 +92,9 @@ namespace ReceiptOCR {
         fullImageButton->Click += gcnew EventHandler(this, &UploadForm::SelectFullImage);
         Controls->Add(fullImageButton);
 
-        Primary(this, "ไปหน้าวิเคราะห์", 614, 592, 200)->Click += gcnew EventHandler(this, &UploadForm::Next);
+        nextButton = Primary(this, "ไปหน้าวิเคราะห์", 614, 592, 200);
+        nextButton->Click += gcnew EventHandler(this, &UploadForm::Next);
+        SetNextEnabled(false);
     }
 
     void LoadPreview(String^ path) {
@@ -202,8 +205,29 @@ namespace ReceiptOCR {
         return Point(ix, iy);
     }
 
+    void SetNextEnabled(bool enabled) {
+        nextButton->Enabled = enabled;
+        nextButton->BackColor = enabled ? Accent() : Color::LightGray;
+        nextButton->ForeColor = enabled ? Color::White : Color::DimGray;
+    }
+
+    void ClearProcessedPreview(String^ statusMessage) {
+        processedPngBytes = nullptr;
+        auto oldAfter = afterBox->Image;
+        afterBox->Image = nullptr;
+        delete oldAfter;
+        afterBox->Invalidate();
+        SetNextEnabled(false);
+        if (statusMessage != nullptr) {
+            afterStatus->Text = statusMessage;
+        }
+    }
+
     void RefreshProcessedPreview() {
         if (!sourceBytes || sourceBytes->Length == 0 || imgWidth <= 0 || imgHeight <= 0) {
+            ClearProcessedPreview(beforeBox->Image
+                ? "ประมวลผลภาพไม่สำเร็จ"
+                : "รอเลือกภาพเพื่อประมวลผลด้วย OpenCV");
             return;
         }
 
@@ -219,13 +243,18 @@ namespace ReceiptOCR {
                 req, CurrentMode(), outPng, outW, outH);
         }
         if (!ok || outPng.empty()) {
-            afterStatus->Text = "ประมวลผลภาพไม่สำเร็จ";
+            ClearProcessedPreview("ประมวลผลภาพไม่สำเร็จ");
             return;
         }
 
-        Bitmap^ afterBmp = BytesToBitmap(outPng);
+        Bitmap^ afterBmp = nullptr;
+        try {
+            afterBmp = BytesToBitmap(outPng);
+        } catch (Exception^) {
+            afterBmp = nullptr;
+        }
         if (!afterBmp) {
-            afterStatus->Text = "สร้างภาพหลังปรับไม่สำเร็จ";
+            ClearProcessedPreview("สร้างภาพหลังปรับไม่สำเร็จ");
             return;
         }
 
@@ -237,6 +266,8 @@ namespace ReceiptOCR {
         auto oldAfter = afterBox->Image;
         afterBox->Image = afterBmp;
         delete oldAfter;
+        afterBox->Invalidate();
+        SetNextEnabled(true);
 
         if (hasCustomRoi) {
             beforeStatus->Text = String::Format(
@@ -356,13 +387,13 @@ namespace ReceiptOCR {
     }
 
     void OnModeChanged(Object^, EventArgs^) {
-        if (sourceBytes && imgWidth > 0 && imgHeight > 0) {
+        if (beforeBox->Image || (sourceBytes && imgWidth > 0 && imgHeight > 0)) {
             RefreshProcessedPreview();
         }
     }
 
     void SelectFullImage(Object^, EventArgs^) {
-        if (!sourceBytes || imgWidth <= 0 || imgHeight <= 0) return;
+        if (!beforeBox->Image || imgWidth <= 0 || imgHeight <= 0) return;
         roiX = 0;
         roiY = 0;
         roiW = imgWidth;
@@ -386,7 +417,10 @@ namespace ReceiptOCR {
 
     void Next(Object^, EventArgs^) {
         if (!afterBox->Image || !processedPngBytes || processedPngBytes->Length == 0) {
-            MessageBox::Show("กรุณาเลือกรูปภาพก่อน");
+            SetNextEnabled(false);
+            if (!beforeBox->Image) {
+                MessageBox::Show("กรุณาเลือกรูปภาพก่อน");
+            }
             return;
         }
         auto path = IO::Path::Combine(IO::Path::GetTempPath(), Guid::NewGuid().ToString() + ".png");
