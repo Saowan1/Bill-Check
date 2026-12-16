@@ -19,6 +19,13 @@ namespace ReceiptOCR {
  public:
     MainForm(){
         saveReceipt = gcnew Action<ReceiptData^,String^>(&ReceiptRepository::Save);
+        auto args = Environment::GetCommandLineArgs();
+        if(args->Length < 2 || args[1]!="--test") {
+            try { ReceiptRepository::Initialize(); }
+            catch(Exception^ e) {
+                MessageBox::Show("เปิดฐานข้อมูลไม่ได้ โปรดตรวจสอบสิทธิ์และพื้นที่จัดเก็บ\n" + e->Message);
+            }
+        }
         Text="Bill Check"; ClientSize=Drawing::Size(1100,720);
         MinimumSize=Drawing::Size(1116,759); StartPosition=FormStartPosition::CenterScreen;
         Font=gcnew Drawing::Font("Leelawadee UI",10);
@@ -107,6 +114,7 @@ namespace ReceiptOCR {
            data->Items->Count!=1 || data->Items[0]->Amount!=data->Total ||
            data->PurchaseDate!=DateTime(2026,12,18) || data->RawText!="OCR")
             throw gcnew Exception("receipt contract");
+        ReceiptRepository::TestStorage(data,imagePath);
     }
     void Attach(BaseForm^ f){
         f->Navigate+=gcnew Action<Page>(this,&MainForm::Switch);

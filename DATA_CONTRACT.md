@@ -10,7 +10,7 @@
 | 1 • MainForm | ProcessedImagePath → AnalyzeForm(String^ imagePath) | พาธว่างเปิดหน้าเปล่าได้ พาธเดิมใช้ฟอร์มเดิม พาธใหม่แทนฟอร์มเก่าและล้างไฟล์ชั่วคราวเก่า |
 | 3 • AnalyzeForm | PNG → ReceiptData^ Result | อ่านภาพแล้วปล่อยล็อก ให้ตรวจและแก้ไขก่อนเรียก RequestSave(data) |
 | 1 • MainForm | event EventHandler^ SaveRequested → OnSaveRequested | อ่าน Result จากหน้าปัจจุบัน ส่งคู่กับพาธ PNG ที่ MainForm ถืออยู่ไปยัง Save |
-| 1 • ReceiptRepository | Save(ReceiptData^ data, String^ imagePath), GetAll(), GetSummary() | เป็นโครง API ยังไม่มี SQLite ทั้งสามเมธอดโยน NotImplementedException |
+| 1 • ReceiptRepository | Save(ReceiptData^ data, String^ imagePath), GetAll(), GetSummary() | เชื่อม SQLite ผ่าน winsqlite3 แล้ว การแสดงผล Home และ History เป็นงานถัดไป |
 
 การย้อนกลับหรือสลับ Sidebar ไม่บันทึกข้อมูล ห้ามลบไฟล์ต้นฉบับ หากเขียน PNG ไม่สำเร็จให้อยู่หน้า Upload การเลือกภาพใหม่แล้วกดวิเคราะห์จะแทนข้อมูลที่ยังไม่บันทึก
 
@@ -58,8 +58,25 @@ try {
 
 RequestSave ใช้หมวดที่เลือก กำหนด Result แล้วส่ง event แบบ synchronous หากตัวรับโยน exception ให้แสดงข้อผิดพลาดและลองใหม่ได้ ห้ามแจ้งสำเร็จก่อนตัวรับทำงานจบ เมื่อสำเร็จฟอร์มเดิมจะป้องกันการส่งซ้ำ รอบนี้ยังไม่มีปุ่มบันทึกจริง
 
-**คนที่ 1** Save คืน void เมื่อสำเร็จ ต้องคัดลอกภาพถาวร เก็บ category_id ตามเลขด้านบนและยอดเป็นสตางค์ จากนั้นรีเฟรช History และ Home โดย GetAll คืน List<ReceiptData^>^ ส่วน GetSummary คืน ReceiptSummary^ มี Count (int), Total, MonthTotal (Decimal บาท) และ ByCategory (Dictionary<ReceiptCategory, Decimal> ยอดสะสมทุกเดือน หมวดที่ไม่มีให้แสดง 0)
+**คนที่ 1** Save คืน void เมื่อสำเร็จ ระบบคัดลอกภาพถาวร เก็บ category_id ตามเลขด้านบนและยอดเป็นสตางค์ งานหน้าจอถัดไปให้รีเฟรช History และ Home โดย GetAll คืน List<ReceiptData^>^ ส่วน GetSummary คืน ReceiptSummary^ มี Count (int), Total, MonthTotal (Decimal บาท) และ ByCategory (Dictionary<ReceiptCategory, Decimal> ยอดสะสมทุกเดือน หมวดที่ไม่มีให้แสดง 0)
 
 ## ตรวจรับ
 
-ใช้ --test ตาม README ทดสอบใบจำลองวันที่ 18 ธันวาคม 2026 ยอด 1,250.50 บาท มีหนึ่งรายการ เริ่มจากข้อความว่างได้ Other แล้วเลือก Grocery ตรวจว่าตัวรับได้ ID 2 พร้อมรูปและข้อมูลครบหนึ่งครั้งแม้ลองส่งซ้ำ เป็นการทดสอบสัญญาระหว่างฟอร์ม ไม่ได้ทดสอบ OCR, การให้คะแนนคำสำคัญ หรือ SQLite
+ใช้ --test ตาม README ทดสอบใบจำลองวันที่ 18 ธันวาคม 2026 ยอด 1,250.50 บาท มีหนึ่งรายการ เริ่มจากข้อความว่างได้ Other แล้วเลือก Grocery ตรวจว่าตัวรับได้ ID 2 พร้อมรูปและข้อมูลครบหนึ่งครั้งแม้ลองส่งซ้ำ เป็นการทดสอบสัญญาระหว่างฟอร์ม รวมการทดสอบ SQLite แยกใน Temp ยังไม่ทดสอบ OCR และการให้คะแนนคำสำคัญ
+
+## ReceiptRepository บน feature/home (WC-003)
+
+- Initialize() สร้างตาราง categories, receipts และ receipt_items เมื่อเริ่มโปรแกรม เรียกซ้ำได้โดยไม่ล้างข้อมูล
+- Save(data, imagePath) รับใบใหม่ Id = 0 และพาธ PNG ที่มีอยู่ เมื่อสำเร็จกำหนด Id และ ImagePath สัมพัทธ์ให้ data ใช้ ResolveImagePath(data->ImagePath) เมื่อแสดงภาพ
+- Update(data) ใช้ Id เดิม แทนข้อมูลและรายการสินค้าทั้งชุดในธุรกรรมเดียว เก็บภาพเดิมไว้ แต่ละรายการต้องมีชื่อ จำนวนบวก และราคาไม่ติดลบที่ละเอียดไม่เกินสตางค์
+- Delete(id) ลบใบเสร็จพร้อมสินค้า จากนั้นลบสำเนาภาพ หากไฟล์ถูกล็อกอาจเกิด IOException หลังลบแถวแล้ว ให้แจ้งผู้ใช้และโหลดข้อมูลใหม่
+- Search(keyword, category, fromDay, throughDay) คืน List<ReceiptData^>^ ล่าสุดก่อน ค้นคำตามตัวอักษรในชื่อร้าน ข้อความ OCR และชื่อสินค้า ไม่ตีความ % เป็น wildcard รวมวันเริ่มและวันสิ้นสุด ใช้ Nullable<ReceiptCategory>() และ Nullable<DateTime>() เพื่อข้ามตัวกรอง
+- GetSummary() คืนยอดเดือนปัจจุบัน ส่วน GetSummaryForMonth(month) เลือกเดือนของ MonthTotal ได้ Count, Total และ ByCategory คิดจากทุกเดือนทั้งสองเมธอด
+
+ตัวอย่างเรียกจาก History เพื่อค้นของใช้เดือนธันวาคม 2026
+
+```cpp
+auto rows = ReceiptRepository::Search("ร้าน", System::Nullable<ReceiptCategory>(ReceiptCategory::Grocery),
+    System::Nullable<System::DateTime>(System::DateTime(2026,12,1)),
+    System::Nullable<System::DateTime>(System::DateTime(2026,12,31)));
+```

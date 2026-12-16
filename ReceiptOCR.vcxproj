@@ -14,7 +14,7 @@
 </PropertyGroup>
 <ItemDefinitionGroup>
 <ClCompile><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>$(OpenCVRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
-<Link><SubSystem>Windows</SubSystem><EntryPointSymbol>main</EntryPointSymbol><AdditionalLibraryDirectories>$(OpenCVRoot)\x64\vc16\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>opencv_world510.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+<Link><SubSystem>Windows</SubSystem><EntryPointSymbol>main</EntryPointSymbol><AdditionalLibraryDirectories>$(OpenCVRoot)\x64\vc16\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>opencv_world510.lib;winsqlite3.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
 </ItemDefinitionGroup>
 <ItemGroup><Reference Include="System"/><Reference Include="System.Drawing"/><Reference Include="System.Windows.Forms"/></ItemGroup>
 <ItemGroup><ClCompile Include="main.cpp"/><ClCompile Include="ImageProcessor.cpp"><CompileAsManaged>false</CompileAsManaged><ExceptionHandling>Sync</ExceptionHandling></ClCompile><ClCompile Include="OcrService.cpp"/><ClCompile Include="ReceiptClassifier.cpp"/><ClCompile Include="ReceiptRepository.cpp"/></ItemGroup>
