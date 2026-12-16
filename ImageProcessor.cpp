@@ -1,5 +1,6 @@
 #include "ImageProcessor.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -21,6 +22,129 @@ static cv::Mat decodeColorMat(const std::uint8_t* rawBytes, std::size_t rawSize)
     cv::Mat buffer(1, static_cast<int>(rawSize), CV_8UC1,
                    const_cast<std::uint8_t*>(rawBytes));
     return cv::imdecode(buffer, cv::IMREAD_COLOR);
+}
+
+// Edge-preserving denoise + background illumination normalization + soft watermark suppression.
+// Preserves sharp Thai vowels, tone marks, and decimal points while flattening slip watermarks.
+static cv::Mat buildCleanReceiptGray(const cv::Mat& croppedBgr) {
+    cv::Mat gray;
+    cv::cvtColor(croppedBgr, gray, cv::COLOR_BGR2GRAY);
+    const int minSide = std::min(gray.cols, gray.rows);
+
+    cv::Mat smooth;
+    if (minSide >= 5) {
+        cv::bilateralFilter(gray, smooth, 5, 28.0, 28.0);
+    } else {
+        smooth = gray;
+    }
+
+    cv::Mat normalized;
+    if (minSide >= 15) {
+        int bgSize = std::clamp(minSide / 8, 15, 31);
+        if (bgSize > minSide) {
+            bgSize = minSide;
+        }
+        if (bgSize % 2 == 0) {
+            bgSize = (bgSize > 3) ? (bgSize - 1) : 3;
+        }
+        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(bgSize, bgSize));
+        cv::Mat background;
+        cv::morphologyEx(smooth, background, cv::MORPH_CLOSE, kernel);
+        cv::max(background, 1, background);
+        cv::divide(smooth, background, normalized, 255.0);
+    } else {
+        normalized = smooth;
+    }
+
+    cv::Mat lut(1, 256, CV_8UC1);
+    uchar* p = lut.ptr<uchar>();
+    for (int v = 0; v < 256; ++v) {
+        if (v >= 224) {
+            p[v] = 255;
+        } else if (v >= 192) {
+            double t = static_cast<double>(v - 192) / 32.0;
+            int mapped = static_cast<int>(std::lround(180.0 + t * 75.0));
+            p[v] = static_cast<uchar>(std::clamp(mapped, 0, 255));
+        } else {
+            int mapped = static_cast<int>(std::lround(v * 0.94));
+            p[v] = static_cast<uchar>(std::clamp(mapped, 0, 255));
+        }
+    }
+
+    cv::Mat cleanGray;
+    cv::LUT(normalized, lut, cleanGray);
+    return cleanGray;
+}
+
+// Removes isolated background noise speckles while preserving small punctuation (.)
+// and Thai vowels/tone marks located near text strokes.
+static cv::Mat removeIsolatedSpeckles(const cv::Mat& binaryWhiteBg) {
+    cv::Mat fg = 255 - binaryWhiteBg;
+    cv::Mat labels, stats, centroids;
+    const int numLabels = cv::connectedComponentsWithStats(fg, labels, stats, centroids, 8, CV_32S);
+    if (numLabels <= 1) {
+        return binaryWhiteBg;
+    }
+
+    const int imgArea = binaryWhiteBg.cols * binaryWhiteBg.rows;
+    const int maxAnchorArea = std::max(64, (imgArea * 4) / 10);
+
+    struct Box { int x1, y1, x2, y2; };
+    std::vector<Box> anchors;
+    anchors.reserve(static_cast<std::size_t>(numLabels));
+
+    for (int i = 1; i < numLabels; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        const int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        const int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if ((area >= 12 || (h >= 7 && area >= 8)) && area <= maxAnchorArea) {
+            const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+            const int y = stats.at<int>(i, cv::CC_STAT_TOP);
+            anchors.push_back(Box{ x, y, x + w, y + h });
+        }
+    }
+
+    std::vector<std::uint8_t> keep(static_cast<std::size_t>(numLabels), 1);
+    keep[0] = 0;
+
+    constexpr int padX = 16;
+    constexpr int padY = 18;
+    for (int i = 1; i < numLabels; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (area <= 1) {
+            keep[static_cast<std::size_t>(i)] = 0;
+            continue;
+        }
+        if (area <= 6) {
+            const int x1 = stats.at<int>(i, cv::CC_STAT_LEFT);
+            const int y1 = stats.at<int>(i, cv::CC_STAT_TOP);
+            const int x2 = x1 + stats.at<int>(i, cv::CC_STAT_WIDTH);
+            const int y2 = y1 + stats.at<int>(i, cv::CC_STAT_HEIGHT);
+            bool nearText = false;
+            for (const Box& a : anchors) {
+                if (x2 >= a.x1 - padX && x1 <= a.x2 + padX &&
+                    y2 >= a.y1 - padY && y1 <= a.y2 + padY) {
+                    nearText = true;
+                    break;
+                }
+            }
+            if (!nearText) {
+                keep[static_cast<std::size_t>(i)] = 0;
+            }
+        }
+    }
+
+    cv::Mat cleaned(binaryWhiteBg.size(), CV_8UC1, cv::Scalar(255));
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* lblRow = labels.ptr<int>(r);
+        uchar* outRow = cleaned.ptr<uchar>(r);
+        for (int c = 0; c < labels.cols; ++c) {
+            if (keep[static_cast<std::size_t>(lblRow[c])]) {
+                outRow[c] = 0;
+            }
+        }
+    }
+    return cleaned;
 }
 
 bool decodeReceiptImage(
@@ -99,55 +223,37 @@ bool processReceiptImage(
         }
 
         cv::Mat cropped = src(cv::Rect(safeRoi.x, safeRoi.y, safeRoi.width, safeRoi.height));
-        cv::Mat gray;
-        cv::cvtColor(cropped, gray, cv::COLOR_BGR2GRAY);
-
-        cv::Mat denoised;
-        if (gray.cols >= 3 && gray.rows >= 3) {
-            cv::GaussianBlur(gray, denoised, cv::Size(3, 3), 0.0);
-        } else {
-            denoised = gray;
-        }
-
-        cv::Mat enhanced;
-        if (denoised.cols >= 16 && denoised.rows >= 16) {
-            const int tileX = std::clamp(denoised.cols / 64, 2, 8);
-            const int tileY = std::clamp(denoised.rows / 64, 2, 8);
-            cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(tileX, tileY));
-            clahe->apply(denoised, enhanced);
-        } else {
-            enhanced = denoised;
-        }
-
         cv::Mat result;
-        if (mode == ProcessMode::AdaptiveThreshold) {
-            const int minSide = std::min(enhanced.cols, enhanced.rows);
-            if (minSide >= 3) {
-                int blockSize = std::clamp(minSide / 16, 15, 31);
-                if (blockSize > minSide) {
-                    blockSize = minSide;
-                }
-                if (blockSize % 2 == 0) {
-                    blockSize = (blockSize > 3) ? (blockSize - 1) : 3;
-                }
-                if (blockSize < 3) {
-                    blockSize = 3;
-                }
-                cv::adaptiveThreshold(
-                    enhanced, result, 255,
-                    cv::ADAPTIVE_THRESH_GAUSSIAN_C,
-                    cv::THRESH_BINARY,
-                    blockSize, 10.0);
-            } else {
-                cv::threshold(enhanced, result, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-            }
+
+        if (mode == ProcessMode::OriginalColor) {
+            result = cropped;
         } else {
-            if (enhanced.cols >= 3 && enhanced.rows >= 3) {
-                cv::Mat smooth;
-                cv::GaussianBlur(enhanced, smooth, cv::Size(0, 0), 1.2);
-                cv::addWeighted(enhanced, 1.5, smooth, -0.5, 0.0, result);
+            cv::Mat cleanGray = buildCleanReceiptGray(cropped);
+            if (mode == ProcessMode::EnhancedGray) {
+                result = cleanGray;
             } else {
-                result = enhanced;
+                const int minSide = std::min(cleanGray.cols, cleanGray.rows);
+                if (minSide >= 3) {
+                    int blockSize = std::clamp(minSide / 10, 21, 35);
+                    if (blockSize > minSide) {
+                        blockSize = minSide;
+                    }
+                    if (blockSize % 2 == 0) {
+                        blockSize = (blockSize > 3) ? (blockSize - 1) : 3;
+                    }
+                    if (blockSize < 3) {
+                        blockSize = 3;
+                    }
+                    cv::Mat binary;
+                    cv::adaptiveThreshold(
+                        cleanGray, binary, 255,
+                        cv::ADAPTIVE_THRESH_GAUSSIAN_C,
+                        cv::THRESH_BINARY,
+                        blockSize, 16.0);
+                    result = removeIsolatedSpeckles(binary);
+                } else {
+                    cv::threshold(cleanGray, result, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+                }
             }
         }
 
