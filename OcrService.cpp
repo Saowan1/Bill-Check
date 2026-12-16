@@ -228,6 +228,7 @@ namespace ReceiptOCR {
             "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" +
             bankPattern + "|" + kasikornPattern, options);
         Regex paymentHeading("^ชำระ\\s*เงิน\\s*สำเร็จ", options);
+        Regex misreadPaymentHeading("^ซำระ\\s*เงิน\\s*สำเร็จ(?=$|[\\s:=：]|K\\s*\\+)", options);
         Regex kPlusBrand("(?<![a-z0-9])K\\s*\\+(?![a-z0-9])", options);
         // ก/ค in the bank name and ↓/ง/1 in the masked account row can be OCR variants.
         Regex kPlusAccount("^(?:[↓ง]\\s*|1\\s+)(?=[x*0-9\\s-]*[x*])(?=[x*0-9\\s-]*[0-9])"
@@ -239,6 +240,7 @@ namespace ReceiptOCR {
         bool previousWasKPlusBank = false;
         bool hasReceiptLabel = false;
         bool hasPaymentHeading = false;
+        bool hasMisreadPaymentHeading = false;
         bool hasKPlusBrand = false;
         bool multipleKPlusAccounts = false;
         int afterBankArrow = -1;
@@ -256,11 +258,13 @@ namespace ReceiptOCR {
             previousWasKPlusBank = kPlusBank.IsMatch(line);
             hasReceiptLabel |= storeLabel.IsMatch(line) || netLabel.IsMatch(line);
             hasPaymentHeading |= paymentHeading.IsMatch(line);
+            hasMisreadPaymentHeading |= misreadPaymentHeading.IsMatch(line);
             hasKPlusBrand |= kPlusBrand.IsMatch(line);
         }
 
         int firstAmountLine = 0;
-        bool kPlusSlip = hasPaymentHeading && hasKPlusBrand && !hasReceiptLabel;
+        bool kPlusSlip = hasKPlusBrand && !hasReceiptLabel &&
+            (hasPaymentHeading || (hasMisreadPaymentHeading && afterKPlusAccount >= 0));
         if (kPlusSlip) {
             transferSlip = true;
             if (afterKPlusAccount >= 0) firstAmountLine = afterKPlusAccount;
