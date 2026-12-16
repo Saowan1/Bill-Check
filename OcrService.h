@@ -2,6 +2,10 @@
 
 namespace ReceiptOCR {
     public ref class OcrResult sealed {
+    internal:
+        bool NameConflict;
+        bool DateConflict;
+        bool TotalConflict;
     public:
         System::String^ RawText;
         System::String^ StoreName;
