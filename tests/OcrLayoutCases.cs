@@ -1,6 +1,9 @@
 ﻿using System;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
+using System.ComponentModel;
+using System.Windows.Forms;
 using ReceiptOCR;
 
 class Check {
@@ -26,12 +29,59 @@ class Check {
             bmp.Save(path);
         }
     }
+    static void VerifySlipStatus(string label, OcrResult result, SlipClassification expected) {
+        if (result.SlipStatus != expected)
+            throw new Exception(label + ": expected " + expected + " but got " + result.SlipStatus);
+        Console.WriteLine(label + " => " + result.SlipStatus);
+    }
+
+    static void VerifySlipClassification() {
+        string transfer = "โอนเงินสําเร็จ\nธ.กสิกรไทย\nผู้รับ: ร้านตัวอย่าง\nวันที่ 15 ธ.ค. 2569\nจำนวนเงิน 100.00 บาท";
+        var complete = OcrService.Parse(transfer);
+        var partial = OcrService.Parse(transfer.Replace("ผู้รับ: ร้านตัวอย่าง\n", ""));
+        var receipt = OcrService.Parse("Store: Test Cafe\nDate: 2026-12-15\nGrand Total 100.00\nชำระผ่าน SCB");
+        VerifySlipStatus("Complete bank transfer", complete, SlipClassification.LikelySlip);
+        VerifySlipStatus("Missing recipient", partial, SlipClassification.NeedsReview);
+        VerifySlipStatus("Missing amount", OcrService.Parse(transfer.Replace("100.00 บาท", "")), SlipClassification.NeedsReview);
+        VerifySlipStatus("Ambiguous amount", OcrService.Parse(transfer + "\nยอดโอน 200.00 บาท"), SlipClassification.NeedsReview);
+        VerifySlipStatus("Zero amount", OcrService.Parse(transfer.Replace("100.00", "0.00")), SlipClassification.NeedsReview);
+        VerifySlipStatus("Bank name alone", OcrService.Parse("SCB"), SlipClassification.NotSlip);
+        VerifySlipStatus("Amount alone", OcrService.Parse("100.00 บาท"), SlipClassification.NotSlip);
+        VerifySlipStatus("Retail receipt with bank footer", receipt, SlipClassification.NotSlip);
+        foreach (var title in new [] {"รายการเดินบัญชี SCB", "บัตรประจำตัวประชาชน", "สมุดบัญชี", "โอนเงินไม่สำเร็จ"})
+            VerifySlipStatus(title, OcrService.Parse(title + "\n" + transfer), SlipClassification.NotSlip);
+        VerifySlipStatus("Empty OCR", OcrService.Parse(""), SlipClassification.NotSlip);
+        VerifyAnalyzeStatus(complete, "น่าจะเป็นสลิป");
+        VerifyAnalyzeStatus(partial, "อาจเป็นสลิป ต้องตรวจ");
+        VerifyAnalyzeStatus(receipt, "ไม่เข้าเกณฑ์สลิปโอนเงินหรือจ่ายบิล");
+    }
+
+    static void VerifyAnalyzeStatus(OcrResult result, string expected) {
+        using (var form = new AnalyzeForm(null)) {
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var worker = new BackgroundWorker();
+            var completed = new RunWorkerCompletedEventArgs(result, null, false);
+            form.GetType().GetMethod("ApplyOcr", flags).Invoke(form, new object[] { worker, completed });
+            var label = (Label)form.GetType().GetField("slipStatus", flags).GetValue(form);
+            var confirm = (Button)form.GetType().GetField("confirm", flags).GetValue(form);
+            var store = (TextBox)form.GetType().GetField("store", flags).GetValue(form);
+            var total = (TextBox)form.GetType().GetField("total", flags).GetValue(form);
+            if (label.Text != expected || !confirm.Enabled ||
+                store.Text != (result.StoreName ?? "") ||
+                total.Text != (result.Total.HasValue ? result.Total.Value.ToString("0.00",
+                    System.Globalization.CultureInfo.InvariantCulture) : ""))
+                throw new Exception("Analyze status changed the review flow: " + label.Text);
+            Console.WriteLine("Analyze: " + label.Text);
+        }
+    }
+
     static void VerifyBillPayment() {
         const string raw = "| & เมนู 14-4\n. * จ่ายบิลสําเร็จ       rey\nC00000000000000000000 tee.\n๐ จาก\n"
             + "ผู้โอนสมมติ\nกรุงไทย\nXXX-X-XX000-0\nไปยัง\n๒       SCB มณี SHOP (ร้านไก่ทอดตัวอย่าง)\n"
             + "(000000000000000)\nรหัสร้านค้า 000000000000000\nรหัสอ้างอิงร้านค้า SCB\n"
             + "จํานวนเงิน     30.00 บาท\nค่าธรรมเนียม     0.00 บาท\nวันที่ทํารายการ     16 ธ.ค. 2569 - 11:26";
         var bill = OcrService.Parse(raw);
+        VerifySlipStatus("Bill payment", bill, SlipClassification.LikelySlip);
         if (bill.StoreName != "SCB มณี SHOP (ร้านไก่ทอดตัวอย่าง)" ||
             bill.PurchaseDate != new DateTime(2026,12,16) || bill.Total != 30m || bill.RawText != raw)
             throw new Exception("Bill payment fields: " + bill.StoreName + " / " + bill.PurchaseDate + " / " + bill.Total);
@@ -92,6 +142,7 @@ class Check {
             // Optional local test with a PNG of the MAKE slip. Do not add personal slips to Git.
             var receipt = OcrService.ReadPng(args[0]);
             Console.WriteLine("Local MAKE total=" + receipt.Total + " date=" + receipt.PurchaseDate + " hasRecipient=" + !string.IsNullOrWhiteSpace(receipt.StoreName));
+            VerifySlipStatus("Local MAKE", receipt, SlipClassification.LikelySlip);
             var expectedTotal = args.Length == 3 ? decimal.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 100m;
             if (receipt.Total != expectedTotal) return 1;
             if (args.Length >= 2) {
@@ -102,6 +153,7 @@ class Check {
             }
             return 0;
         }
+        VerifySlipClassification();
         VerifyBillPayment();
         VerifyMakeSlip(false, false);
         VerifyMakeSlip(true, false);
@@ -114,6 +166,7 @@ class Check {
                 Draw(path,test == "K+",test == "below",test == "ambiguous");
                 var r = OcrService.ReadPng(path);
                 var legacy = OcrService.Parse(r.RawText);
+                VerifySlipStatus(test, r, test == "K+" ? SlipClassification.LikelySlip : SlipClassification.NotSlip);
                 Console.WriteLine(test + ": raw-only " + legacy.StoreName + " / " + legacy.PurchaseDate + " / " + legacy.Total);
                 Console.WriteLine("    layout " + r.StoreName + " / " + r.PurchaseDate + " / " + r.Total);
                 if (test == "ambiguous" && r.Total.HasValue) throw new Exception("picked a conflicting amount");

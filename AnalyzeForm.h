@@ -11,6 +11,7 @@ namespace ReceiptOCR {
  public ref class AnalyzeForm : BaseForm {
     PictureBox^ preview;
     Label^ status;
+    Label^ slipStatus;
     TextBox^ rawText;
     TextBox^ store;
     TextBox^ date;
@@ -70,6 +71,8 @@ namespace ReceiptOCR {
         if (!preview->Image) Caption(preview, imageMessage, 75, 190, 250, 44, 11, false);
 
         auto details = Card(433, 145, 381, 465);
+        slipStatus = Caption(details, "", 22, 400, 337, 24, 10, true);
+        slipStatus->Visible = false;
         Caption(details, "ข้อความจาก OCR", 22, 14, 337, 24, 10, true);
         rawText = gcnew TextBox();
         rawText->ReadOnly = true;
@@ -142,6 +145,25 @@ namespace ReceiptOCR {
             if (read->Total.HasValue)
                 total->Text = read->Total.Value.ToString("0.00", CultureInfo::InvariantCulture);
             SelectedCategory = ReceiptClassifier::Classify(read->StoreName, originalText);
+            switch (read->SlipStatus) {
+            case SlipClassification::LikelySlip:
+                slipStatus->Text = "น่าจะเป็นสลิป";
+                slipStatus->ForeColor = Accent();
+                break;
+            case SlipClassification::NeedsReview:
+                slipStatus->Text = "อาจเป็นสลิป ต้องตรวจ";
+                slipStatus->ForeColor = Color::SaddleBrown;
+                break;
+            default:
+                slipStatus->Text = "ไม่เข้าเกณฑ์สลิปโอนเงินหรือจ่ายบิล";
+                slipStatus->ForeColor = Color::SlateGray;
+                break;
+            }
+            if (!String::IsNullOrWhiteSpace(originalText)) {
+                slipStatus->Visible = true;
+                status->Top = 425;
+                status->Height = 32;
+            }
             status->Text = String::IsNullOrWhiteSpace(originalText)
                 ? "อ่านข้อความจากภาพไม่ได้ กรุณากรอกข้อมูลเอง"
                 : "ตรวจข้อมูลและกรอกช่องที่ยังว่าง";
