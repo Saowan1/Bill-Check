@@ -426,12 +426,18 @@ namespace ReceiptOCR {
             return date;
         }
 
-        String^ NameFromMakeRegion(String^ text) {
+        String^ NameFromMakeRegion(String^ text, bool% senderInRegion) {
             // Ignore logos and masked account rows. Require a name with two Thai words.
-            Regex nameLine("^[ก-ฮ][ก-๎]+(?:[ \\t]+[ก-ฮ][ก-๎]+)+$");
+            Regex nameLine("^[ก-ฮ][ก-๎]+(?:[ \t]+[ก-ฮ][ก-๎]+)+$");
+            Regex senderLabel(R"(^(?:ผู้\s*(?:โอน|ส่ง)|(?:จาก|from|sender)(?=\s|[:：]|$)))",
+                RegexOptions::IgnoreCase | RegexOptions::CultureInvariant);
             String^ name = nullptr;
             for each (String^ row in text->Split('\n')) {
                 auto candidate = Regex::Replace(row->Trim(), "^[0-9๐-๙]\\s+(?=[ก-ฮ])", "");
+                if (senderLabel.IsMatch(NormalizeForParsing(candidate))) {
+                    senderInRegion = true;
+                    return nullptr;
+                }
                 if (!nameLine.IsMatch(candidate)) continue;
                 candidate = Regex::Replace(candidate, "[ \\t]+", " ");
                 if (name != nullptr && name != candidate) return nullptr;
@@ -460,15 +466,17 @@ namespace ReceiptOCR {
                 }
             }
             if (needsName) {
-                auto first = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .40, .67, .20, 11));
-                auto second = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .395, .68, .185, 6));
-                if (first != nullptr && first == second) {
-                    result->StoreName = first;
-                } else {
-                    // Give a cropped diacritic one independent check, without choosing a name on a tie.
-                    auto third = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .365, .68, .245, 6));
-                    if (third != nullptr && (third == first || third == second)) result->StoreName = third;
-                }
+                bool senderInRegion = false;
+                // The wider pass also sees labels just above the candidate name.
+                auto context = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .365, .68, .245, 6), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+                auto first = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .40, .67, .20, 11), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+                auto second = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .395, .68, .185, 6), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+
+                if (first != nullptr && first == second) result->StoreName = first;
+                else if (context != nullptr && (context == first || context == second)) result->StoreName = context;
             }
         }
     }

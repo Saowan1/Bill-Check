@@ -45,7 +45,7 @@ class Check {
         Console.WriteLine("Bill payment: " + bill.StoreName + " / " + bill.PurchaseDate + " / " + bill.Total);
     }
 
-    static void VerifyMakeSlip(bool conflict, bool omitAmount) {
+    static void VerifyMakeSlip(bool conflict, bool omitAmount, bool senderOnly = false, bool separateSenderLabel = false) {
         string path = Path.Combine(Path.GetTempPath(), "make-layout-" + Guid.NewGuid() + ".png");
         try {
             using (var bmp = new Bitmap(940, 1040))
@@ -55,8 +55,17 @@ class Check {
                 Action<string,int,int> print = (str,x,y) => g.DrawString(str,font,Brushes.Black,x,y);
                 print("โอนเงินสำเร็จ",55,55); print("make",720,55);
                 print("15 ธ.ค. 2569 21:43",55,128);
-                print("ผู้รับทดสอบ",120,328);
-                print("xxx-x-x0000-x",120,398);
+                if (senderOnly) {
+                    if (separateSenderLabel) {
+                        print("ผู้โอน",80,382);
+                        print("สมชาย ทดสอบ",80,460);
+                    } else {
+                        print("ผู้โอน สมชาย ทดสอบ",80,460);
+                    }
+                } else {
+                    print("ผู้รับทดสอบ",120,328);
+                }
+                print("xxx-x-x0000-x",120,senderOnly ? 525 : 398);
                 print("งานวน",55,620); // Reproduces the misread amount label.
                 if (!omitAmount) print("100.00 uw",55,690);
                 if (conflict) print("200.00 un",55,762);
@@ -65,13 +74,15 @@ class Check {
                 bmp.Save(path);
             }
             var result = OcrService.ReadPng(path);
+            if (senderOnly && !string.IsNullOrWhiteSpace(result.StoreName))
+                throw new Exception("MAKE used the sender as recipient");
             if (conflict || omitAmount) {
                 if (result.Total.HasValue) throw new Exception("MAKE guessed an ambiguous or missing payment: " + result.Total);
             } else if (result.Total != 100m || OcrService.Parse(result.RawText).Total.HasValue) {
                 throw new Exception("MAKE layout recovery did not get 100.00 from the noisy row: " + result.Total +
                     Environment.NewLine + result.RawText);
             }
-            Console.WriteLine("MAKE conflict=" + conflict + " missing=" + omitAmount + " total=" + result.Total);
+            Console.WriteLine("MAKE conflict=" + conflict + " missing=" + omitAmount + " senderOnly=" + senderOnly + " total=" + result.Total);
         } finally { File.Delete(path); }
     }
 
@@ -95,6 +106,8 @@ class Check {
         VerifyMakeSlip(false, false);
         VerifyMakeSlip(true, false);
         VerifyMakeSlip(false, true);
+        VerifyMakeSlip(false, false, true);
+        VerifyMakeSlip(false, false, true, true);
         foreach (var test in new [] {"right", "below", "K+", "ambiguous"}) {
             string path = Path.Combine(Path.GetTempPath(), "layout-" + Guid.NewGuid() + ".png");
             try {
