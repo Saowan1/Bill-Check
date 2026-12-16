@@ -50,7 +50,10 @@ namespace ReceiptOCR {
         if(target==Page::Home && !isTest) home->RefreshDashboard();
         BaseForm^ active=home;
         if(target==Page::Upload) active=upload;
-        if(target==Page::History) active=history;
+        if(target==Page::History) {
+            if(!isTest) history->RefreshHistory();
+            active=history;
+        }
         if(target==Page::Analyze){
             if(!analysis || path!=upload->ProcessedImagePath){
                 auto next=gcnew AnalyzeForm(upload->ProcessedImagePath);
