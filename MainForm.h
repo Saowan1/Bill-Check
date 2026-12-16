@@ -16,11 +16,13 @@ namespace ReceiptOCR {
     String^ path;
     Action<ReceiptData^,String^>^ saveReceipt;
     int sampleCount;
+    bool isTest;
  public:
     MainForm(){
         saveReceipt = gcnew Action<ReceiptData^,String^>(&ReceiptRepository::Save);
         auto args = Environment::GetCommandLineArgs();
-        if(args->Length < 2 || args[1]!="--test") {
+        isTest = args->Length >= 2 && args[1]=="--test";
+        if(!isTest) {
             try { ReceiptRepository::Initialize(); }
             catch(Exception^ e) {
                 MessageBox::Show("เปิดฐานข้อมูลไม่ได้ โปรดตรวจสอบสิทธิ์และพื้นที่จัดเก็บ\n" + e->Message);
@@ -45,6 +47,7 @@ namespace ReceiptOCR {
         Attach(home); Attach(upload); Attach(history); Switch(Page::Home);
     }
     void Switch(Page target){
+        if(target==Page::Home && !isTest) home->RefreshDashboard();
         BaseForm^ active=home;
         if(target==Page::Upload) active=upload;
         if(target==Page::History) active=history;
@@ -58,6 +61,8 @@ namespace ReceiptOCR {
             active=analysis;
         }
         for(int i=0;i<4;i++) menu[i]->BackColor=i==(int)target?BaseForm::Accent():Color::FromArgb(20,39,56);
+        for each(Control^ page in host->Controls)
+            if(page!=active && page->Visible) page->Hide();
         active->Show(); active->BringToFront();
     }
     void Smoke(){

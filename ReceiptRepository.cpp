@@ -255,8 +255,7 @@ List<ReceiptData^>^ ReceiptRepository::Search(String^ keyword, Nullable<ReceiptC
 
 ReceiptSummary^ ReceiptRepository::GetSummary() { return GetSummaryForMonth(DateTime::Today); }
 
-ReceiptSummary^ ReceiptRepository::GetSummaryForMonth(DateTime month) {
-    Database db(root);
+static ReceiptSummary^ ReadSummary(Database& db, DateTime month) {
     Query q(db,"SELECT category_id,count(*),sum(total_satang),"
         "sum(CASE WHEN substr(purchase_date,1,7)=? THEN total_satang ELSE 0 END) "
         "FROM receipts GROUP BY category_id");
@@ -270,6 +269,43 @@ ReceiptSummary^ ReceiptRepository::GetSummaryForMonth(DateTime month) {
         summary->ByCategory[(ReceiptCategory)(int)q.Int(0)] = Baht(q.Int(2));
     }
     return summary;
+}
+
+ReceiptSummary^ ReceiptRepository::GetSummaryForMonth(DateTime month) {
+    Database db(root);
+    return ReadSummary(db,month);
+}
+
+DashboardData^ ReceiptRepository::GetDashboard(DateTime today) {
+    // Read all three views from a single snapshot, without item rows or OCR text.
+    auto view = gcnew DashboardData();
+    view->Today = today.Date;
+    view->Daily = gcnew array<Decimal>(7);
+    view->Recent = gcnew List<RecentReceipt^>();
+    Database db(root);
+    db.Run("BEGIN");
+    view->Summary = ReadSummary(db,view->Today);
+    auto first = view->Today.AddDays(-6);
+    Query days(db,"SELECT substr(purchase_date,1,10),sum(total_satang) FROM receipts "
+                  "WHERE purchase_date>=? AND purchase_date<? GROUP BY 1");
+    days.Text(1,Stamp(first));
+    days.Text(2,Stamp(view->Today.AddDays(1)));
+    while(days.Next()) {
+        auto day = DateTime::ParseExact(days.Read(0),"yyyy-MM-dd",CultureInfo::InvariantCulture);
+        view->Daily[day.Subtract(first).Days] = Baht(days.Int(1));
+    }
+    Query recent(db,"SELECT purchase_date,store_name,category_id,total_satang FROM receipts "
+                    "ORDER BY purchase_date DESC,id DESC LIMIT 5");
+    while(recent.Next()) {
+        auto line = gcnew RecentReceipt();
+        line->Purchased = DateTime::ParseExact(recent.Read(0),"yyyy-MM-dd HH:mm:ss.fffffff",CultureInfo::InvariantCulture);
+        line->Store = recent.Read(1);
+        line->Category = (ReceiptCategory)(int)recent.Int(2);
+        line->Amount = Baht(recent.Int(3));
+        view->Recent->Add(line);
+    }
+    db.Run("COMMIT");
+    return view;
 }
 
 // Called only by MainForm::Smoke, using a unique, disposable test database.
@@ -321,6 +357,28 @@ void ReceiptRepository::TestStorage(ReceiptData^ sample, String^ png) {
         Delete(other->Id);
         if(GetSummary()->Count || File::Exists(copy) || !File::Exists(png))
             throw gcnew Exception("SQLite delete");
+        auto date = DateTime(2026,1,3);
+        auto blank = GetDashboard(date);
+        if(blank->Summary->Count || blank->Recent->Count || blank->Daily[6]!=Decimal::Zero)
+            throw gcnew Exception("Empty dashboard");
+        // Dec 27 through Jan 4, plus a second receipt late on Jan 3.
+        for(int i=-7;i<=2;i++) {
+            auto row = gcnew ReceiptData();
+            row->StoreName = "ร้านทดสอบ";
+            row->PurchaseDate = date.AddDays(i==2 ? 0 : i).AddHours(i==2 ? 23 : 8);
+            row->Total = Baht(101);
+            row->Category = (ReceiptCategory)(i+8);
+            Save(row,png);
+        }
+        auto dash = GetDashboard(date);
+        if(dash->Summary->Count!=10 || dash->Summary->Total!=Baht(1010) ||
+           dash->Summary->MonthTotal!=Baht(505) || dash->Recent->Count!=5 ||
+           dash->Recent[0]->Purchased.Date!=date.AddDays(1) || dash->Recent[1]->Purchased.Hour!=23 ||
+           dash->Daily[0]!=Baht(101) || dash->Daily[6]!=Baht(202))
+            throw gcnew Exception("Dashboard date boundaries");
+        for(int i=1;i<=10;i++)
+            if(dash->Summary->ByCategory[(ReceiptCategory)i]!=Baht(101))
+                throw gcnew Exception("Dashboard categories");
     } finally {
         root = oldRoot;
         if(Directory::Exists(temp) && Path::GetDirectoryName(temp)==Path::GetTempPath()->TrimEnd('\\') &&
