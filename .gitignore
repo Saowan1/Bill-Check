@@ -1,0 +1,21 @@
+.vs/
+x64/
+*.user
+*.db*
+*.pdb
+*.obj
+*.exe
+*.dll
+*.traineddata
+*.zip
+*.log
+
+# Private samples and local configuration
+*.png
+*.jpg
+*.jpeg
+*.sqlite*
+.env
+.env.*
+*.suo
+*.metagen

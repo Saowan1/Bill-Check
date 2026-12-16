@@ -1,0 +1,24 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>
+<PropertyGroup Label="Globals">
+<ProjectGuid>{E2CC83AC-DBE7-4824-AFAA-3CB60E40724C}</ProjectGuid>
+<Keyword>ManagedCProj</Keyword><RootNamespace>ReceiptOCR</RootNamespace>
+<TargetFrameworkVersion>v4.8</TargetFrameworkVersion><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+</PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props"/>
+<PropertyGroup Label="Configuration"><ConfigurationType>Application</ConfigurationType><PlatformToolset>v145</PlatformToolset><CLRSupport>true</CLRSupport><CharacterSet>Unicode</CharacterSet></PropertyGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.props"/>
+<PropertyGroup>
+<OpenCVRoot Condition="'$(OpenCVRoot)'==''">C:\opencv\build</OpenCVRoot>
+<OutDir>$(ProjectDir)x64\Release\</OutDir><IntDir>$(ProjectDir)x64\obj\</IntDir>
+</PropertyGroup>
+<ItemDefinitionGroup>
+<ClCompile><AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions><RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>$(OpenCVRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+<Link><SubSystem>Windows</SubSystem><EntryPointSymbol>main</EntryPointSymbol><AdditionalLibraryDirectories>$(OpenCVRoot)\x64\vc16\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>opencv_world510.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+</ItemDefinitionGroup>
+<ItemGroup><Reference Include="System"/><Reference Include="System.Drawing"/><Reference Include="System.Windows.Forms"/></ItemGroup>
+<ItemGroup><ClCompile Include="main.cpp"/><ClCompile Include="ImageProcessor.cpp"><CompileAsManaged>false</CompileAsManaged><ExceptionHandling>Sync</ExceptionHandling></ClCompile><ClCompile Include="OcrService.cpp"/><ClCompile Include="ReceiptClassifier.cpp"/><ClCompile Include="ReceiptRepository.cpp"/></ItemGroup>
+<ItemGroup><ClInclude Include="*.h"/></ItemGroup>
+<Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets"/>
+<Target Name="CopyCV" AfterTargets="Build"><Copy SourceFiles="$(OpenCVRoot)\x64\vc16\bin\opencv_world510.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"/></Target>
+</Project>
