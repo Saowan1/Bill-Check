@@ -219,15 +219,33 @@ namespace ReceiptOCR {
         Regex slipHeading("^(?:ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?|ผู้\\s*โอน(?:\\s*เงิน)?)(?=\\s|[:：]|$)|"
             "^(?:สลิปโอนเงิน|โอนเงินสำเร็จ|โอนสำเร็จ)", options);
         Regex transferAmount("^(?:จำนวน(?:\\s*เงิน(?:\\s*โอน)?)?|ยอด\\s*โอน)(?=\\s|[:：฿0-9]|$)\\s*[:：]?\\s*", options);
+        String^ bankPattern = "^(?:ธนาคาร\\s*[ก-ฮ]|ธ\\s*\\.\\s*(?:กสิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี(?:อยุธยา)?|"
+            "ออมสิน|อาคารสงเคราะห์|ทหารไทยธนชาต|ทีเอ็มบีธนชาต|ทิสโก้|ยูโอบี|ไทยเครดิต|เกียรตินาคินภัทร|ก\\.\\s*ส\\.?)(?=$|[\\s(:：]))";
+        Regex bankLine(bankPattern, options);
         Regex slipField("^(?:ผู้\\s*(?:รับ|โอน)|จำนวน|ยอด|ค่าธรรมเนียม|ค่าบริการ|(?:เลข(?:ที่)?\\s*)?(?:อ้างอิง|รายการ|ธุรกรรม|บัญชี)|"
             "บัญชี|ธนาคาร|พร้อมเพย์|สแกน|หมายเหตุ|บันทึกช่วยจำ|วันที่|เวลา)|"
-            "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b", options);
+            "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" + bankPattern, options);
+
         bool transferSlip = false;
-        for each (String^ text in lines) {
-            if (slipHeading.IsMatch(NormalizeForParsing(text->Trim()))) {
+        bool previousWasBank = false;
+        bool hasReceiptLabel = false;
+        int afterBankArrow = -1;
+        for (int index = 0; index < lines->Length; ++index) {
+            String^ line = NormalizeForParsing(lines[index]->Trim());
+            if (slipHeading.IsMatch(line)) {
                 transferSlip = true;
                 break;
             }
+            if (line->Length == 0) continue;
+            if (afterBankArrow < 0 && previousWasBank && line == "↓") afterBankArrow = index + 1;
+            previousWasBank = bankLine.IsMatch(line);
+            hasReceiptLabel |= storeLabel.IsMatch(line) || netLabel.IsMatch(line);
+        }
+        int firstAmountLine = 0;
+        if (!transferSlip && afterBankArrow >= 0 && !hasReceiptLabel) {
+            // Only consider amounts in the transfer section below the arrow.
+            transferSlip = true;
+            firstAmountLine = afterBankArrow;
         }
 
         bool storeConflict = false;
@@ -268,6 +286,7 @@ namespace ReceiptOCR {
                 result->PurchaseDate = date;
             }
 
+            if (index < firstAmountLine) continue;
             auto label = transferSlip ? transferAmount.Match(line) : netLabel.Match(line);
             int priority = 3;
             if (!transferSlip && !label->Success) {
