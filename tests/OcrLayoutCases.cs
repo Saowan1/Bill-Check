@@ -1,0 +1,131 @@
+﻿using System;
+using System.Drawing;
+using System.IO;
+using ReceiptOCR;
+
+class Check {
+    static void Draw(string path, bool kPlus, bool below, bool ambiguous) {
+        using (var bmp = new Bitmap(1100, 750))
+        using (var g = Graphics.FromImage(bmp))
+        using (var font = new Font("Leelawadee UI", 52, GraphicsUnit.Pixel)) {
+            g.Clear(Color.White);
+            Action<string,int,int> print = (str,x,y) => g.DrawString(str,font,Brushes.Black,x,y);
+            if (kPlus) {
+                var rows = new [] {"ชำระเงินสำเร็จ K+", "14 ธ.ค. 69 23:11 น.", "ธ.กสิกรไทย",
+                    "1 xxx-x-x0000-x", "J] MAJOR CINEPLEX", "GROUP PCL.", "จำนวน:", "20.00 บาท [ต[ต]", "ค่าธรรมเนียม: 0.00 บาท"};
+                for (int i = 0; i < rows.Length; i++) print(rows[i],64,15+i*76);
+            } else {
+                print("Store",64,30); print("Lotus Cafe",430,30);
+                print("Date",64,122); print("2026-12-16",below ? 64 : 430,below ? 182 : 122);
+                print("Coffee",64,265); print("1",430,265);
+                print("จำนวนเงิน",64,360);
+                print("20.00",below ? 100 : 430,below ? 430 : 360);
+                if (ambiguous) print("จำนวนเงิน 30.00",64,520);
+                print("Cash 100.00",64,650);
+            }
+            bmp.Save(path);
+        }
+    }
+    static void VerifyBillPayment() {
+        const string raw = "| & เมนู 14-4\n. * จ่ายบิลสําเร็จ       rey\nC00000000000000000000 tee.\n๐ จาก\n"
+            + "ผู้โอนสมมติ\nกรุงไทย\nXXX-X-XX000-0\nไปยัง\n๒       SCB มณี SHOP (ร้านไก่ทอดตัวอย่าง)\n"
+            + "(000000000000000)\nรหัสร้านค้า 000000000000000\nรหัสอ้างอิงร้านค้า SCB\n"
+            + "จํานวนเงิน     30.00 บาท\nค่าธรรมเนียม     0.00 บาท\nวันที่ทํารายการ     16 ธ.ค. 2569 - 11:26";
+        var bill = OcrService.Parse(raw);
+        if (bill.StoreName != "SCB มณี SHOP (ร้านไก่ทอดตัวอย่าง)" ||
+            bill.PurchaseDate != new DateTime(2026,12,16) || bill.Total != 30m || bill.RawText != raw)
+            throw new Exception("Bill payment fields: " + bill.StoreName + " / " + bill.PurchaseDate + " / " + bill.Total);
+        var feeOnly = OcrService.Parse(raw.Replace("จํานวนเงิน     30.00 บาท\n", ""));
+        if (feeOnly.Total.HasValue) throw new Exception("Fee treated as payment");
+        var conflict = OcrService.Parse(raw + "\nจํานวนเงิน 40.00 บาท");
+        if (conflict.Total.HasValue) throw new Exception("Conflicting bill payment amounts");
+        var unrelated = OcrService.Parse(raw.Replace("จ่ายบิลสําเร็จ", "เอกสารทั่วไป"));
+        if (unrelated.StoreName != null || unrelated.Total.HasValue)
+            throw new Exception("Unrelated document mistaken for a bill payment");
+        Console.WriteLine("Bill payment: " + bill.StoreName + " / " + bill.PurchaseDate + " / " + bill.Total);
+    }
+
+    static void VerifyMakeSlip(bool conflict, bool omitAmount, bool senderOnly = false, bool separateSenderLabel = false) {
+        string path = Path.Combine(Path.GetTempPath(), "make-layout-" + Guid.NewGuid() + ".png");
+        try {
+            using (var bmp = new Bitmap(940, 1040))
+            using (var g = Graphics.FromImage(bmp))
+            using (var font = new Font("Leelawadee UI", 50, GraphicsUnit.Pixel)) {
+                g.Clear(Color.AliceBlue);
+                Action<string,int,int> print = (str,x,y) => g.DrawString(str,font,Brushes.Black,x,y);
+                print("โอนเงินสำเร็จ",55,55); print("make",720,55);
+                print("15 ธ.ค. 2569 21:43",55,128);
+                if (senderOnly) {
+                    if (separateSenderLabel) {
+                        print("ผู้โอน",80,382);
+                        print("สมชาย ทดสอบ",80,460);
+                    } else {
+                        print("ผู้โอน สมชาย ทดสอบ",80,460);
+                    }
+                } else {
+                    print("ผู้รับทดสอบ",120,328);
+                }
+                print("xxx-x-x0000-x",120,senderOnly ? 525 : 398);
+                print("งานวน",55,620); // Reproduces the misread amount label.
+                if (!omitAmount) print("100.00 uw",55,690);
+                if (conflict) print("200.00 un",55,762);
+                print("ค่าธรรมเนียม",55,845);
+                print("0.00 บาท",55,917);
+                bmp.Save(path);
+            }
+            var result = OcrService.ReadPng(path);
+            if (senderOnly && !string.IsNullOrWhiteSpace(result.StoreName))
+                throw new Exception("MAKE used the sender as recipient");
+            if (conflict || omitAmount) {
+                if (result.Total.HasValue) throw new Exception("MAKE guessed an ambiguous or missing payment: " + result.Total);
+            } else if (result.Total != 100m || OcrService.Parse(result.RawText).Total.HasValue) {
+                throw new Exception("MAKE layout recovery did not get 100.00 from the noisy row: " + result.Total +
+                    Environment.NewLine + result.RawText);
+            }
+            Console.WriteLine("MAKE conflict=" + conflict + " missing=" + omitAmount + " senderOnly=" + senderOnly + " total=" + result.Total);
+        } finally { File.Delete(path); }
+    }
+
+    [STAThread]
+    static int Main(string[] args) {
+        if (args.Length >= 1 && args.Length <= 3) {
+            // Optional local test with a PNG of the MAKE slip. Do not add personal slips to Git.
+            var receipt = OcrService.ReadPng(args[0]);
+            Console.WriteLine("Local MAKE total=" + receipt.Total + " date=" + receipt.PurchaseDate + " hasRecipient=" + !string.IsNullOrWhiteSpace(receipt.StoreName));
+            var expectedTotal = args.Length == 3 ? decimal.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 100m;
+            if (receipt.Total != expectedTotal) return 1;
+            if (args.Length >= 2) {
+                bool nameMatches = args[1] == "--check-fields" ? !string.IsNullOrWhiteSpace(receipt.StoreName) : receipt.StoreName != null && receipt.StoreName.Replace("\u0E4D\u0E32", "\u0E33") == args[1];
+                bool dateMatches = receipt.PurchaseDate == new DateTime(2026,12,15);
+                Console.WriteLine("Name matched=" + nameMatches + " date=" + receipt.PurchaseDate);
+                if (!nameMatches || !dateMatches) return 1;
+            }
+            return 0;
+        }
+        VerifyBillPayment();
+        VerifyMakeSlip(false, false);
+        VerifyMakeSlip(true, false);
+        VerifyMakeSlip(false, true);
+        VerifyMakeSlip(false, false, true);
+        VerifyMakeSlip(false, false, true, true);
+        foreach (var test in new [] {"right", "below", "K+", "ambiguous"}) {
+            string path = Path.Combine(Path.GetTempPath(), "layout-" + Guid.NewGuid() + ".png");
+            try {
+                Draw(path,test == "K+",test == "below",test == "ambiguous");
+                var r = OcrService.ReadPng(path);
+                var legacy = OcrService.Parse(r.RawText);
+                Console.WriteLine(test + ": raw-only " + legacy.StoreName + " / " + legacy.PurchaseDate + " / " + legacy.Total);
+                Console.WriteLine("    layout " + r.StoreName + " / " + r.PurchaseDate + " / " + r.Total);
+                if (test == "ambiguous" && r.Total.HasValue) throw new Exception("picked a conflicting amount");
+                if ((test == "right" || test == "below") && legacy.Total.HasValue) throw new Exception("fixture did not exercise layout amount");
+                if ((test == "right" || test == "below") &&
+                    (r.StoreName != "Lotus Cafe" || r.PurchaseDate != new DateTime(2026,12,16) || r.Total != 20m))
+                    throw new Exception("generic fields missing");
+                if (test == "K+" && (r.StoreName != "MAJOR CINEPLEX GROUP PCL." ||
+                    r.PurchaseDate != new DateTime(2026,12,14) || r.Total != 20m))
+                    throw new Exception("K+ regression");
+            } finally { File.Delete(path); }
+        }
+        return 0;
+    }
+}

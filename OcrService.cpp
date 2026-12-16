@@ -1,5 +1,6 @@
 #include "OcrService.h"
 #include <Windows.h>
+#undef GetTempPath
 #include <vcclr.h>
 #include <vector>
 
@@ -58,11 +59,12 @@ namespace ReceiptOCR {
             }
         }
 
-        String^ RunTesseract(String^ executable, String^ appDir, String^ imagePath) {
+        String^ RunTesseract(String^ executable, String^ appDir, String^ imagePath, bool tsv, int pageMode = 6) {
             pin_ptr<const wchar_t> inputPath = PtrToStringChars(imagePath);
             pin_ptr<const wchar_t> appPath = PtrToStringChars(appDir);
             pin_ptr<const wchar_t> enginePath = PtrToStringChars(executable);
-            String^ arguments = "\"" + executable + "\" stdin stdout --tessdata-dir tessdata -l tha+eng --psm 6";
+            String^ arguments = "\"" + executable + "\" stdin stdout --tessdata-dir tessdata -l tha+eng --psm " + pageMode.ToString(CultureInfo::InvariantCulture);
+            if (tsv) arguments += " -c tessedit_create_tsv=1";
             pin_ptr<const wchar_t> argumentChars = PtrToStringChars(arguments);
             const wchar_t* first = argumentChars;
             std::vector<wchar_t> commandLine(first, first + arguments->Length + 1);
@@ -141,7 +143,7 @@ namespace ReceiptOCR {
                 match = Regex::Match(text,
                     "^(?<day>[0-9]{1,2})\\s+(?<thaiMonth>[ก-ฮ][ิี]?\\s*\\.?\\s*[ก-ฮ]\\.?)\\s+"
                     "(?:(?:พ\\.?\\s*ศ\\.?)\\s*)?(?<year>[0-9]{4}|[0-9]{2})"
-                    "(?:\\s+(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?\\s*(?:น\\.?)?)?$");
+                    "(?:\\s+(?:[-–]\\s*)?(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?\\s*(?:น\\.?)?)?$");
                 if (!match->Success) return false;
                 array<String^>^ months = {"มค", "กพ", "มีค", "เมย", "พค", "มิย", "กค", "สค", "กย", "ตค", "พย", "ธค"};
                 String^ abbreviation = Regex::Replace(match->Groups["thaiMonth"]->Value, "[.\\s]", "");
@@ -187,6 +189,296 @@ namespace ReceiptOCR {
             }
             return Regex::Replace(fullName->ToString(), "\\s+", " ");
         }
+
+        ref class LayoutLine sealed {
+        public:
+            String^ Page;
+            String^ Text;
+            int Left, Top, Right, Bottom;
+        };
+
+        Collections::Generic::List<LayoutLine^>^ ReadLayoutLines(String^ tsv) {
+            auto lines = gcnew Collections::Generic::List<LayoutLine^>();
+            auto byId = gcnew Collections::Generic::Dictionary<String^, LayoutLine^>();
+            if (String::IsNullOrEmpty(tsv)) return lines;
+            for each (String^ row in tsv->Split('\n')) {
+                auto cells = row->TrimEnd('\r')->Split(gcnew array<wchar_t>{'\t'}, 12);
+                if (cells->Length != 12 || cells[0] != "5" || String::IsNullOrWhiteSpace(cells[11])) continue;
+                int left, top, width, height;
+                if (!Int32::TryParse(cells[6], left) || !Int32::TryParse(cells[7], top) ||
+                    !Int32::TryParse(cells[8], width) || !Int32::TryParse(cells[9], height) ||
+                    left < 0 || top < 0 || width <= 0 || height <= 0 ||
+                    width > Int32::MaxValue - left || height > Int32::MaxValue - top) continue;
+                String^ id = String::Join("/", cells, 1, 4);
+                LayoutLine^ line;
+                if (!byId->TryGetValue(id, line)) {
+                    line = gcnew LayoutLine();
+                    line->Page = cells[1];
+                    line->Text = cells[11]->Trim();
+                    line->Left = left; line->Top = top;
+                    line->Right = left + width; line->Bottom = top + height;
+                    byId->Add(id, line);
+                    lines->Add(line);
+                } else {
+                    line->Text += " " + cells[11]->Trim();
+                    line->Left = Math::Min(line->Left, left);
+                    line->Top = Math::Min(line->Top, top);
+                    line->Right = Math::Max(line->Right, left + width);
+                    line->Bottom = Math::Max(line->Bottom, top + height);
+                }
+            }
+            return lines;
+        }
+
+        String^ AdjacentValue(LayoutLine^ label, Collections::Generic::List<LayoutLine^>^ lines) {
+            int height = label->Bottom - label->Top;
+            int belowTop = Int32::MaxValue;
+            String^ right = nullptr;
+            String^ below = nullptr;
+            bool multipleRight = false;
+            bool multipleBelow = false;
+            // Use the whole neighboring line. Never pick a number out of mixed text.
+            for each (LayoutLine^ line in lines) {
+                if (line == label || line->Page != label->Page) continue;
+                int overlap = Math::Min(line->Bottom, label->Bottom) - Math::Max(line->Top, label->Top);
+                if (overlap >= Math::Min(height, line->Bottom - line->Top) / 2 &&
+                    line->Left >= label->Right && (Int64)line->Left - label->Right <= 12LL * height) {
+                    multipleRight |= right != nullptr;
+                    right = line->Text;
+                } else if (line->Top >= label->Bottom && (Int64)line->Top - label->Bottom <= 2LL * height &&
+                    (Int64)line->Right >= (Int64)label->Left - height &&
+                    (Int64)line->Left <= (Int64)label->Right + 8LL * height) {
+                    if (belowTop == Int32::MaxValue || (Int64)line->Top < (Int64)belowTop - height / 2) {
+                        below = line->Text;
+                        belowTop = line->Top;
+                        multipleBelow = false;
+                    } else if (Math::Abs((Int64)line->Top - belowTop) <= height / 2) {
+                        multipleBelow = true;
+                    }
+                }
+            }
+            if (right != nullptr) return multipleRight ? nullptr : right;
+            return multipleBelow ? nullptr : below;
+        }
+
+        void FillFromLayout(OcrResult^ result, String^ tsv) {
+            auto lines = ReadLayoutLines(tsv);
+            auto options = RegexOptions::IgnoreCase | RegexOptions::CultureInvariant;
+            String^ labelPattern = "^(?:(?<total>ยอด\\s*(?:รวม\\s*)?สุทธิ|รวม\\s*สุทธิ|ยอดชำระ|ยอดโอน|จำนวนเงิน(?:โอน|ที่ต้องชำระ)?|grand total|net total|amount due|total due)|"
+                "(?<date>วันที่(?:ซื้อ|โอน|ทำรายการ)?|(?:purchase |receipt )?date)|"
+                "(?<name>ชื่อร้าน(?:ค้า)?|ร้านค้า|ผู้รับ(?:เงิน|โอน)?|store(?: name)?|merchant(?: name)?))"
+                "(?=\\s|[:：]|$)\\s*[:：]?\\s*(?<value>.*)$";
+            // The Thai TSV can separate individual glyphs even when text output joins them.
+            Regex label(Regex::Replace(labelPattern, "(?<=[ก-๙])(?=[ก-๙])", "\\s*"), options);
+            Regex otherField("^(?:ธนาคาร|ธ\\.|ผู้โอน|เลข|บัญชี|จำนวน|ยอด|ค่าธรรมเนียม|cash\\b|change\\b|fee\\b|bank\\b)", options);
+            Nullable<Decimal> total;
+            Nullable<DateTime> date;
+            String^ name = nullptr;
+            bool totalUnclear = false, dateUnclear = false, nameUnclear = false;
+            bool receipt = false, transfer = false;
+            for each (LayoutLine^ line in lines) {
+                auto text = Regex::Replace(line->Text, "\u0E4D\\s*\u0E32", "\u0E33");
+                auto match = label.Match(NormalizeForParsing(text));
+                if (!match->Success) continue;
+                if (match->Groups["name"]->Success) {
+                    if (match->Groups["name"]->Value->StartsWith("ผู้รับ")) transfer = true;
+                    else receipt = true;
+                }
+            }
+            for each (LayoutLine^ line in lines) {
+                auto text = Regex::Replace(line->Text, "\u0E4D\\s*\u0E32", "\u0E33");
+                auto match = label.Match(NormalizeForParsing(text));
+                if (!match->Success) continue;
+                String^ value = match->Groups["value"]->Value->Trim();
+                if (value->Length == 0) value = AdjacentValue(line, lines);
+                if (match->Groups["total"]->Success) {
+                    Decimal parsed;
+                    if (value == nullptr || !TryAmount(NormalizeForParsing(value), parsed)) totalUnclear = true;
+                    else { totalUnclear |= total.HasValue && total.Value != parsed; total = parsed; }
+                } else if (match->Groups["date"]->Success) {
+                    DateTime parsed;
+                    if (value == nullptr || !TryReceiptDate(NormalizeForParsing(value), parsed)) dateUnclear = true;
+                    else { dateUnclear |= date.HasValue && date.Value != parsed; date = parsed; }
+                } else {
+                    if (value == nullptr || !IsRecipientNameLine(value, %otherField) || label.IsMatch(value)) nameUnclear = true;
+                    else { nameUnclear |= name != nullptr && name != value; name = value; }
+                }
+            }
+            if (!result->Total.HasValue && !result->TotalConflict && !totalUnclear) result->Total = total;
+            if (!result->PurchaseDate.HasValue && !result->DateConflict && !dateUnclear) result->PurchaseDate = date;
+            if (String::IsNullOrWhiteSpace(result->StoreName) && !result->NameConflict && !nameUnclear && !(receipt && transfer)) result->StoreName = name;
+        }
+
+        bool IsMakeTransfer(String^ text) {
+            auto normalized = NormalizeForParsing(text);
+            auto options = RegexOptions::IgnoreCase | RegexOptions::CultureInvariant;
+            return Regex::IsMatch(normalized, "(?m)^\\s*โอน\\s*เงิน\\s*สำเร็จ", options) &&
+                Regex::IsMatch(normalized, "\\bmake\\b", options);
+        }
+
+        void FillMakeAmount(OcrResult^ result, String^ tsv) {
+            auto lines = ReadLayoutLines(tsv);
+            Regex amountLabel("^(?:จำนวน|จำนวนเงิน|งานวน)[:：]?$");
+            // The fee label can lose the last Thai glyph in sparse OCR.
+            Regex feeLabel("^ค่าธรรมเนียม?");
+            Regex valuePattern("^(?<number>[0-9]{1,3}(?:,[0-9]{3})*\\.[0-9]{2}|[0-9]+\\.[0-9]{2})\\s*(?:บ\\s*า\\s*ท|ย\\s*า\\s*ท|un|uw)?$",
+                RegexOptions::IgnoreCase | RegexOptions::CultureInvariant);
+            LayoutLine^ label = nullptr;
+            for each (LayoutLine^ line in lines) {
+                auto text = NormalizeForParsing(Regex::Replace(line->Text, "[ \\t]", ""));
+                if (!amountLabel.IsMatch(text)) continue;
+                if (label != nullptr) { result->TotalConflict = true; return; }
+                label = line;
+            }
+            if (label == nullptr) return;
+            int height = label->Bottom - label->Top;
+            int feeTop = Int32::MaxValue;
+            for each (LayoutLine^ line in lines) {
+                if (line->Page != label->Page || line->Top < label->Bottom ||
+                    Math::Abs((Int64)line->Left - label->Left) > 2LL * height) continue;
+                auto text = NormalizeForParsing(Regex::Replace(line->Text, "[ \\t]", ""));
+                if (feeLabel.IsMatch(text)) feeTop = Math::Min(feeTop, line->Top);
+            }
+            if (feeTop == Int32::MaxValue) return;
+
+            Nullable<Decimal> total;
+            for each (LayoutLine^ line in lines) {
+                if (line->Page != label->Page || line->Top < label->Bottom ||
+                    line->Bottom > feeTop || (Int64)line->Top - label->Bottom > 5LL * height ||
+                    Math::Abs((Int64)line->Left - label->Left) > 2LL * height) continue;
+                auto text = NormalizeForParsing(line->Text->Trim());
+                if (!Regex::IsMatch(text, "^[0-9]")) continue;
+                // A candidate must sit below the label and be an entire amount row.
+                auto match = valuePattern.Match(text);
+                Decimal parsed;
+                if (!match->Success || !TryAmount(match->Groups["number"]->Value, parsed)) return;
+                if (total.HasValue && total.Value != parsed) {
+                    result->TotalConflict = true;
+                    return;
+                }
+                total = parsed;
+            }
+            if (total.HasValue) result->Total = total;
+        }
+
+        void ReadSparseMakeAmount(OcrResult^ result, String^ executable, String^ appDir, String^ imagePath) {
+            auto temporary = Path::Combine(Path::GetTempPath(), "bill-layout-" + Guid::NewGuid().ToString("N") + ".png");
+            try {
+                Drawing::Bitmap source(imagePath);
+                // Cap scratch-image memory while making faint amount labels easier to recognize.
+                if (source.Width <= 2000 && source.Height <= 2000) {
+                    // MAKE places the amount and fee labels in the left column, away from the QR.
+                    int columnWidth = Math::Max(1, source.Width * 68 / 100);
+                    Drawing::Bitmap^ column = source.Clone(Drawing::Rectangle(0, 0, columnWidth, source.Height),
+                        Drawing::Imaging::PixelFormat::Format24bppRgb);
+                    try {
+                        {
+                            Drawing::Bitmap enlargedColumn(column, columnWidth * 2, source.Height * 2);
+                            enlargedColumn.Save(temporary, Drawing::Imaging::ImageFormat::Png);
+                        }
+                        FillMakeAmount(result, RunTesseract(executable, appDir, temporary, true, 6));
+                    } finally { delete column; }
+                    if (!result->Total.HasValue && !result->TotalConflict) {
+                        Drawing::Bitmap enlarged(%source, source.Width * 2, source.Height * 2);
+                        enlarged.Save(temporary, Drawing::Imaging::ImageFormat::Png);
+                        FillMakeAmount(result, RunTesseract(executable, appDir, temporary, true, 11));
+                    }
+                } else {
+                    FillMakeAmount(result, RunTesseract(executable, appDir, imagePath, true, 11));
+                }
+            } finally {
+                if (File::Exists(temporary)) File::Delete(temporary);
+            }
+        }
+
+        String^ ReadMakeRegion(Drawing::Bitmap% source, String^ executable, String^ appDir,
+            double x, double y, double width, double height, int pageMode, int scale = 2) {
+            auto bounds = Drawing::Rectangle(
+                (int)Math::Round(source.Width * x), (int)Math::Round(source.Height * y),
+                (int)Math::Round(source.Width * width), (int)Math::Round(source.Height * height));
+            if (bounds.Width <= 0 || bounds.Height <= 0) return String::Empty;
+            auto path = Path::Combine(Path::GetTempPath(), "bill-make-" + Guid::NewGuid().ToString("N") + ".png");
+            auto cropped = source.Clone(bounds, Drawing::Imaging::PixelFormat::Format24bppRgb);
+            try {
+                {
+                    if (scale == 1) {
+                        cropped->Save(path, Drawing::Imaging::ImageFormat::Png);
+                    } else {
+                        Drawing::Bitmap enlarged(cropped, bounds.Width * scale, bounds.Height * scale);
+                        enlarged.Save(path, Drawing::Imaging::ImageFormat::Png);
+                    }
+                }
+                return RunTesseract(executable, appDir, path, false, pageMode);
+            } finally {
+                delete cropped;
+                if (File::Exists(path)) File::Delete(path);
+            }
+        }
+
+        Nullable<DateTime> DateFromMakeRegion(String^ text) {
+            Nullable<DateTime> date;
+            for each (String^ row in text->Split('\n')) {
+                DateTime candidate;
+                if (!TryReceiptDate(NormalizeForParsing(row->Trim()), candidate)) continue;
+                if (date.HasValue && date.Value != candidate) return Nullable<DateTime>();
+                date = candidate;
+            }
+            return date;
+        }
+
+        String^ NameFromMakeRegion(String^ text, bool% senderInRegion) {
+            // Ignore logos and masked account rows. Require a name with two Thai words.
+            Regex nameLine("^[ก-ฮ][ก-๎]+(?:[ \t]+[ก-ฮ][ก-๎]+)+$");
+            Regex senderLabel(R"(^(?:ผู้\s*(?:โอน|ส่ง)|(?:จาก|from|sender)(?=\s|[:：]|$)))",
+                RegexOptions::IgnoreCase | RegexOptions::CultureInvariant);
+            String^ name = nullptr;
+            for each (String^ row in text->Split('\n')) {
+                auto candidate = Regex::Replace(row->Trim(), "^[0-9๐-๙]\\s+(?=[ก-ฮ])", "");
+                if (senderLabel.IsMatch(NormalizeForParsing(candidate))) {
+                    senderInRegion = true;
+                    return nullptr;
+                }
+                if (!nameLine.IsMatch(candidate)) continue;
+                candidate = Regex::Replace(candidate, "[ \\t]+", " ");
+                if (name != nullptr && name != candidate) return nullptr;
+                name = candidate;
+            }
+            return name;
+        }
+
+        void FillMakeIdentity(OcrResult^ result, String^ executable, String^ appDir, String^ imagePath) {
+            bool needsDate = !result->PurchaseDate.HasValue && !result->DateConflict;
+            bool needsName = String::IsNullOrWhiteSpace(result->StoreName) && !result->NameConflict;
+            if (!needsDate && !needsName) return;
+            Drawing::Bitmap source(imagePath);
+            if (source.Width > 2000 || source.Height > 2000 ||
+                (Int64)source.Height * 5 < (Int64)source.Width * 4 ||
+                (Int64)source.Height * 2 > (Int64)source.Width * 3) return;
+
+            // These bands apply only after validating the amount/fee layout of a full MAKE slip.
+            if (needsDate) {
+                // Resizing can blur Thai marks on already readable, full-resolution slips.
+                auto dateText = ReadMakeRegion(source, executable, appDir, .02, .124, .55, .085, 7, 1);
+                result->PurchaseDate = DateFromMakeRegion(dateText);
+                if (!result->PurchaseDate.HasValue) {
+                    dateText = ReadMakeRegion(source, executable, appDir, .02, .124, .55, .085, 7);
+                    result->PurchaseDate = DateFromMakeRegion(dateText);
+                }
+            }
+            if (needsName) {
+                bool senderInRegion = false;
+                // The wider pass also sees labels just above the candidate name.
+                auto context = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .365, .68, .245, 6), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+                auto first = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .40, .67, .20, 11), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+                auto second = NameFromMakeRegion(ReadMakeRegion(source, executable, appDir, 0, .395, .68, .185, 6), senderInRegion);
+                if (senderInRegion) { result->NameConflict = true; return; }
+
+                if (first != nullptr && first == second) result->StoreName = first;
+                else if (context != nullptr && (context == first || context == second)) result->StoreName = context;
+            }
+        }
     }
 
     OcrResult^ OcrService::ReadPng(String^ imagePath) {
@@ -203,7 +495,30 @@ namespace ReceiptOCR {
             !File::Exists(Path::Combine(models, "eng.traineddata")))
             throw gcnew InvalidOperationException("ต้องมี tha.traineddata และ eng.traineddata ใน tessdata ข้าง ReceiptOCR.exe");
 
-        return Parse(RunTesseract(Path::GetFullPath(executable), appDir, imagePath));
+        executable = Path::GetFullPath(executable);
+        auto result = Parse(RunTesseract(executable, appDir, imagePath, false));
+        if (String::IsNullOrWhiteSpace(result->RawText) ||
+            (!String::IsNullOrWhiteSpace(result->StoreName) && result->PurchaseDate.HasValue && result->Total.HasValue))
+            return result;
+        try {
+            // Keep the original text output for review. Coordinates are optional.
+            auto layout = RunTesseract(executable, appDir, imagePath, true);
+            if (!result->Total.HasValue && !result->TotalConflict && IsMakeTransfer(result->RawText)) {
+                FillMakeAmount(result, layout);
+                if (!result->Total.HasValue && !result->TotalConflict) ReadSparseMakeAmount(result, executable, appDir, imagePath);
+                if (result->Total.HasValue) FillMakeIdentity(result, executable, appDir, imagePath);
+            }
+            FillFromLayout(result, layout);
+        } catch (TimeoutException^) {
+            // A slow optional pass must not discard the original OCR result.
+        } catch (InvalidOperationException^) {
+            // Older or incomplete engine installations may not have TSV output.
+        } catch (IOException^) {
+            // The source image may become unavailable between the two passes.
+        } catch (Win32Exception^) {
+            // The optional process or image handle could not be opened.
+        }
+        return result;
     }
 
     OcrResult^ OcrService::Parse(String^ rawText) {
@@ -219,6 +534,9 @@ namespace ReceiptOCR {
         Regex recipientLabel("^ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?(?:\\s*[:：]\\s*|\\s+|$)(?<name>.*)$", options);
         Regex slipHeading("^(?:ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?|ผู้\\s*โอน(?:\\s*เงิน)?)(?=\\s|[:：]|$)|"
             "^(?:สลิปโอนเงิน|โอนเงินสำเร็จ|โอนสำเร็จ)", options);
+        Regex billHeading("^[.*|\\s]*จ่าย\\s*บิล\\s*สำเร็จ(?=$|[\\s:：])", options);
+        Regex billDestination("^ไป\\s*ยัง(?:\\s*[:：]\\s*|\\s+|$)(?<name>.*)$", options);
+        Regex billIcon("^๒\\s+(?=SCB\\s)", options);
         Regex transferAmount("^(?:จำนวน(?:\\s*เงิน(?:\\s*โอน)?)?|ยอด\\s*โอน)(?=\\s|[:：฿0-9]|$)\\s*[:：]?\\s*", options);
         String^ bankPattern = "^(?:ธนาคาร\\s*[ก-ฮ]|ธ\\s*\\.\\s*(?:กสิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี(?:อยุธยา)?|"
             "ออมสิน|อาคารสงเคราะห์|ทหารไทยธนชาต|ทีเอ็มบีธนชาต|ทิสโก้|ยูโอบี|ไทยเครดิต|เกียรตินาคินภัทร|ก\\.\\s*ส\\.?)(?=$|[\\s(:：]))";
@@ -226,7 +544,7 @@ namespace ReceiptOCR {
         Regex bankLine(bankPattern, options);
         Regex kPlusBank(kasikornPattern, options);
         Regex slipField("^(?:ผู้\\s*(?:รับ|โอน)|จำนวน|ยอด|ค่าธรรมเนียม|ค่าบริการ|(?:เลข(?:ที่)?\\s*)?(?:อ้างอิง|รายการ|ธุรกรรม|บัญชี)|"
-            "บัญชี|ธนาคาร|พร้อมเพย์|สแกน|หมายเหตุ|บันทึกช่วยจำ|วันที่|เวลา)|"
+            "บัญชี|ธนาคาร|พร้อมเพย์|รหัสร้านค้า|รหัสอ้างอิง|ไป\\s*ยัง|สแกน|หมายเหตุ|บันทึกช่วยจำ|วันที่|เวลา)|"
             "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" +
             bankPattern + "|" + kasikornPattern, options);
         Regex paymentHeading("^ชำระ\\s*เงิน\\s*สำเร็จ", options);
@@ -243,6 +561,8 @@ namespace ReceiptOCR {
         Regex numericAmountStart("^(?:฿\\s*)?[+-]?[0-9]");
 
         bool transferSlip = false;
+        bool hasBillHeading = false;
+        bool hasBillDestination = false;
         bool previousWasBank = false;
         bool previousWasKPlusBank = false;
         bool hasReceiptLabel = false;
@@ -256,6 +576,8 @@ namespace ReceiptOCR {
             String^ line = NormalizeForParsing(lines[index]->Trim());
             if (line->Length == 0) continue;
             transferSlip |= slipHeading.IsMatch(line);
+            hasBillHeading |= billHeading.IsMatch(line);
+            hasBillDestination |= billDestination.IsMatch(line);
             if (afterBankArrow < 0 && previousWasBank && line == "↓") afterBankArrow = index + 1;
             if (previousWasKPlusBank && kPlusAccount.IsMatch(line)) {
                 multipleKPlusAccounts |= afterKPlusAccount >= 0;
@@ -269,6 +591,8 @@ namespace ReceiptOCR {
             hasKPlusBrand |= kPlusBrand.IsMatch(line);
         }
 
+        bool billPayment = hasBillHeading && hasBillDestination && !hasReceiptLabel;
+        transferSlip |= billPayment;
         int firstAmountLine = 0;
         bool kPlusSlip = hasKPlusBrand && !hasReceiptLabel &&
             (hasPaymentHeading || (hasMisreadPaymentHeading && afterKPlusAccount >= 0));
@@ -301,6 +625,15 @@ namespace ReceiptOCR {
                 result->StoreName = name;
             }
             auto recipient = recipientLabel.Match(sourceLine);
+            auto destination = billPayment ? billDestination.Match(sourceLine) : Match::Empty;
+            if (destination->Success) {
+                // A digit in this position can be the destination icon read as text.
+                String^ name = ReadRecipient(lines, index + 1, destination->Groups["name"]->Value, %slipField, %billIcon);
+                if (name != nullptr) {
+                    recipientConflict |= recipientName != nullptr && recipientName != name;
+                    recipientName = name;
+                }
+            }
             if (recipient->Success) {
                 hasRecipientLabel = true;
                 String^ name = ReadRecipient(lines, index + 1, recipient->Groups["name"]->Value, %slipField);
@@ -362,6 +695,9 @@ namespace ReceiptOCR {
         }
         if (hasKPlusAccountContext && !hasRecipientLabel && !multipleKPlusAccounts)
             recipientName = ReadRecipient(lines, afterKPlusAccount, String::Empty, %slipField, %recipientNoise);
+        result->TotalConflict = totalConflict;
+        result->DateConflict = dateConflict;
+        result->NameConflict = transferSlip ? recipientConflict || multipleKPlusAccounts : storeConflict;
         if (transferSlip) result->StoreName = recipientConflict ? nullptr : recipientName;
         else if (storeConflict) result->StoreName = nullptr;
         if (dateConflict) result->PurchaseDate = Nullable<DateTime>();
