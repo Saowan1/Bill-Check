@@ -171,9 +171,11 @@ namespace ReceiptOCR {
                 !Regex::IsMatch(normalized, "[0-9]{4,}|[xX]{2,}\\s*[-0-9]");
         }
 
-        String^ ReadRecipient(array<String^>^ lines, int nextLine, String^ inlineName, Regex^ slipField) {
+        String^ ReadRecipient(array<String^>^ lines, int nextLine, String^ inlineName, Regex^ slipField,
+            Regex^ leadingNoise = nullptr) {
             String^ name = inlineName->Trim();
             if (name->Length == 0 && nextLine < lines->Length) name = lines[nextLine++]->Trim();
+            if (leadingNoise) name = leadingNoise->Replace(name, "", 1);
             if (!IsRecipientNameLine(name, slipField)) return nullptr;
 
             // Join consecutive name lines until the next section or account details.
@@ -234,6 +236,11 @@ namespace ReceiptOCR {
         Regex kPlusAccount("^(?:[↓ง]\\s*|1\\s+)(?=[x*0-9\\s-]*[x*])(?=[x*0-9\\s-]*[0-9])"
             "(?:[x*0-9]+\\s*-\\s*){2,}[x*0-9]+$", options);
         Regex slipClock("\\s+[0-9]{1,3}\\s*:\\s*[0-9]{2}(?::[0-9]{2})?\\s*(?:น\\.?)?$", options);
+        // Isolated fragments contain punctuation outside the accepted recipient name syntax.
+        Regex recipientNoise("^(?:[\\p{L}\\p{M}]{0,2}[\\]}>]+|[~|^_][~|^_\\]}>]*)\\s+");
+        Regex amountWithTail("^(?<amount>.+?(?:บาท|THB))(?<tail>.+)$", options);
+        Regex amountNoise("^(?:[~|^_\\[\\]{}<>]+|\\[(?:[\\[\\]]|[\\p{L}\\p{M}]{1,2}(?=[\\[\\]]))+\\])$");
+        Regex numericAmountStart("^(?:฿\\s*)?[+-]?[0-9]");
 
         bool transferSlip = false;
         bool previousWasBank = false;
@@ -265,9 +272,10 @@ namespace ReceiptOCR {
         int firstAmountLine = 0;
         bool kPlusSlip = hasKPlusBrand && !hasReceiptLabel &&
             (hasPaymentHeading || (hasMisreadPaymentHeading && afterKPlusAccount >= 0));
+        bool hasKPlusAccountContext = kPlusSlip && afterKPlusAccount >= 0;
         if (kPlusSlip) {
             transferSlip = true;
-            if (afterKPlusAccount >= 0) firstAmountLine = afterKPlusAccount;
+            if (hasKPlusAccountContext) firstAmountLine = afterKPlusAccount;
         } else if (!transferSlip && afterBankArrow >= 0 && !hasReceiptLabel) {
             // Only consider amounts in the transfer section below the arrow.
             transferSlip = true;
@@ -339,12 +347,21 @@ namespace ReceiptOCR {
                 result->Total = Nullable<Decimal>();
             }
             Decimal amount;
-            if (!TryAmount(amountText, amount)) continue;
+            if (!TryAmount(amountText, amount)) {
+                if (!hasKPlusAccountContext) continue;
+                auto candidate = amountWithTail.Match(amountText);
+                if (!candidate->Success || !amountNoise.IsMatch(candidate->Groups["tail"]->Value->Trim()) ||
+                    !TryAmount(candidate->Groups["amount"]->Value, amount)) {
+                    // A damaged numeric candidate may disagree with another readable amount.
+                    totalConflict |= numericAmountStart.IsMatch(amountText);
+                    continue;
+                }
+            }
             totalConflict |= result->Total.HasValue && result->Total.Value != amount;
             result->Total = amount;
         }
-        if (kPlusSlip && !hasRecipientLabel && !multipleKPlusAccounts && afterKPlusAccount >= 0)
-            recipientName = ReadRecipient(lines, afterKPlusAccount, String::Empty, %slipField);
+        if (hasKPlusAccountContext && !hasRecipientLabel && !multipleKPlusAccounts)
+            recipientName = ReadRecipient(lines, afterKPlusAccount, String::Empty, %slipField, %recipientNoise);
         if (transferSlip) result->StoreName = recipientConflict ? nullptr : recipientName;
         else if (storeConflict) result->StoreName = nullptr;
         if (dateConflict) result->PurchaseDate = Nullable<DateTime>();
