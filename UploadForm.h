@@ -67,10 +67,11 @@ namespace ReceiptOCR {
         Caption(this, "โหมดปรับภาพ:", 38, 548, 104, 28, 9.5f, true);
         modeBox = gcnew ComboBox();
         modeBox->DropDownStyle = ComboBoxStyle::DropDownList;
-        modeBox->SetBounds(144, 548, 252, 28);
-        modeBox->Items->Add("ขาวดำชัดสำหรับ OCR (Adaptive)");
-        modeBox->Items->Add("ระดับเทา + เพิ่มความคมชัด");
-        modeBox->SelectedIndex = 0;
+        modeBox->SetBounds(144, 548, 272, 28);
+        modeBox->Items->Add("ภาพสีต้นฉบับ (เฉพาะ ROI)");
+        modeBox->Items->Add("ระดับเทา + ลดจุดรบกวน");
+        modeBox->Items->Add("ขาวดำ Adaptive (ลดจุดรบกวน)");
+        modeBox->SelectedIndex = 1;
         modeBox->SelectedIndexChanged += gcnew EventHandler(this, &UploadForm::OnModeChanged);
         Controls->Add(modeBox);
 
@@ -167,9 +168,9 @@ namespace ReceiptOCR {
     }
 
     ProcessMode CurrentMode() {
-        return modeBox->SelectedIndex == 1
-            ? ProcessMode::EnhancedGray
-            : ProcessMode::AdaptiveThreshold;
+        if (modeBox->SelectedIndex == 0) return ProcessMode::OriginalColor;
+        if (modeBox->SelectedIndex == 1) return ProcessMode::EnhancedGray;
+        return ProcessMode::AdaptiveThreshold;
     }
 
     bool TryGetZoomLayout(double% scale, double% offsetX, double% offsetY) {
@@ -276,9 +277,18 @@ namespace ReceiptOCR {
             beforeStatus->Text = String::Format(
                 "ทั้งภาพ ({0}×{1} px) • ลากบนภาพเพื่อครอบ ROI", imgWidth, imgHeight);
         }
-        String^ modeText = (CurrentMode() == ProcessMode::AdaptiveThreshold)
-            ? "ขาวดำ Adaptive"
-            : "เทา + คมชัด";
+        String^ modeText;
+        switch (CurrentMode()) {
+            case ProcessMode::OriginalColor:
+                modeText = "ภาพสีต้นฉบับ (เฉพาะ ROI)";
+                break;
+            case ProcessMode::EnhancedGray:
+                modeText = "ระดับเทา + ลดจุดรบกวน";
+                break;
+            default:
+                modeText = "ขาวดำ Adaptive (ลดจุดรบกวน)";
+                break;
+        }
         afterStatus->Text = String::Format("ผลลัพธ์ {0}×{1} px • {2}", outW, outH, modeText);
     }
 

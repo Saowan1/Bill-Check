@@ -16,7 +16,8 @@ struct ImageRect {
 
 enum class ProcessMode {
     AdaptiveThreshold = 0,
-    EnhancedGray = 1
+    EnhancedGray = 1,
+    OriginalColor = 2
 };
 
 struct DecodedImage {
