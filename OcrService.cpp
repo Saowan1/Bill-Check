@@ -171,16 +171,15 @@ namespace ReceiptOCR {
                 !Regex::IsMatch(normalized, "[0-9]{4,}|[xX]{2,}\\s*[-0-9]");
         }
 
-        String^ ReadRecipient(array<String^>^ lines, int index, Match^ label, Regex^ slipField) {
-            String^ name = label->Groups["name"]->Value->Trim();
-            if (name->Length == 0 && index + 1 < lines->Length)
-                name = lines[++index]->Trim();
+        String^ ReadRecipient(array<String^>^ lines, int nextLine, String^ inlineName, Regex^ slipField) {
+            String^ name = inlineName->Trim();
+            if (name->Length == 0 && nextLine < lines->Length) name = lines[nextLine++]->Trim();
             if (!IsRecipientNameLine(name, slipField)) return nullptr;
 
             // Join consecutive name lines until the next section or account details.
             auto fullName = gcnew StringBuilder(name);
-            for (++index; index < lines->Length; ++index) {
-                String^ continuation = lines[index]->Trim();
+            for (; nextLine < lines->Length; ++nextLine) {
+                String^ continuation = lines[nextLine]->Trim();
                 if (!IsRecipientNameLine(continuation, slipField)) break;
                 fullName->Append(" ")->Append(continuation);
             }
@@ -221,28 +220,51 @@ namespace ReceiptOCR {
         Regex transferAmount("^(?:จำนวน(?:\\s*เงิน(?:\\s*โอน)?)?|ยอด\\s*โอน)(?=\\s|[:：฿0-9]|$)\\s*[:：]?\\s*", options);
         String^ bankPattern = "^(?:ธนาคาร\\s*[ก-ฮ]|ธ\\s*\\.\\s*(?:กสิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี(?:อยุธยา)?|"
             "ออมสิน|อาคารสงเคราะห์|ทหารไทยธนชาต|ทีเอ็มบีธนชาต|ทิสโก้|ยูโอบี|ไทยเครดิต|เกียรตินาคินภัทร|ก\\.\\s*ส\\.?)(?=$|[\\s(:：]))";
+        String^ kasikornPattern = "^ธ\\s*(?:\\.\\s*|นาคาร\\s*)[กค]สิกรไทย(?=$|[\\s(:：])";
         Regex bankLine(bankPattern, options);
+        Regex kPlusBank(kasikornPattern, options);
         Regex slipField("^(?:ผู้\\s*(?:รับ|โอน)|จำนวน|ยอด|ค่าธรรมเนียม|ค่าบริการ|(?:เลข(?:ที่)?\\s*)?(?:อ้างอิง|รายการ|ธุรกรรม|บัญชี)|"
             "บัญชี|ธนาคาร|พร้อมเพย์|สแกน|หมายเหตุ|บันทึกช่วยจำ|วันที่|เวลา)|"
-            "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" + bankPattern, options);
+            "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" +
+            bankPattern + "|" + kasikornPattern, options);
+        Regex paymentHeading("^ชำระ\\s*เงิน\\s*สำเร็จ", options);
+        Regex kPlusBrand("(?<![a-z0-9])K\\s*\\+(?![a-z0-9])", options);
+        // ก/ค in the bank name and ↓/ง/1 in the masked account row can be OCR variants.
+        Regex kPlusAccount("^(?:[↓ง]\\s*|1\\s+)(?=[x*0-9\\s-]*[x*])(?=[x*0-9\\s-]*[0-9])"
+            "(?:[x*0-9]+\\s*-\\s*){2,}[x*0-9]+$", options);
+        Regex slipClock("\\s+[0-9]{1,3}\\s*:\\s*[0-9]{2}(?::[0-9]{2})?\\s*(?:น\\.?)?$", options);
 
         bool transferSlip = false;
         bool previousWasBank = false;
+        bool previousWasKPlusBank = false;
         bool hasReceiptLabel = false;
+        bool hasPaymentHeading = false;
+        bool hasKPlusBrand = false;
+        bool multipleKPlusAccounts = false;
         int afterBankArrow = -1;
+        int afterKPlusAccount = -1;
         for (int index = 0; index < lines->Length; ++index) {
             String^ line = NormalizeForParsing(lines[index]->Trim());
-            if (slipHeading.IsMatch(line)) {
-                transferSlip = true;
-                break;
-            }
             if (line->Length == 0) continue;
+            transferSlip |= slipHeading.IsMatch(line);
             if (afterBankArrow < 0 && previousWasBank && line == "↓") afterBankArrow = index + 1;
+            if (previousWasKPlusBank && kPlusAccount.IsMatch(line)) {
+                multipleKPlusAccounts |= afterKPlusAccount >= 0;
+                if (afterKPlusAccount < 0) afterKPlusAccount = index + 1;
+            }
             previousWasBank = bankLine.IsMatch(line);
+            previousWasKPlusBank = kPlusBank.IsMatch(line);
             hasReceiptLabel |= storeLabel.IsMatch(line) || netLabel.IsMatch(line);
+            hasPaymentHeading |= paymentHeading.IsMatch(line);
+            hasKPlusBrand |= kPlusBrand.IsMatch(line);
         }
+
         int firstAmountLine = 0;
-        if (!transferSlip && afterBankArrow >= 0 && !hasReceiptLabel) {
+        bool kPlusSlip = hasPaymentHeading && hasKPlusBrand && !hasReceiptLabel;
+        if (kPlusSlip) {
+            transferSlip = true;
+            if (afterKPlusAccount >= 0) firstAmountLine = afterKPlusAccount;
+        } else if (!transferSlip && afterBankArrow >= 0 && !hasReceiptLabel) {
             // Only consider amounts in the transfer section below the arrow.
             transferSlip = true;
             firstAmountLine = afterBankArrow;
@@ -251,6 +273,7 @@ namespace ReceiptOCR {
         bool storeConflict = false;
         String^ recipientName = nullptr;
         bool recipientConflict = false;
+        bool hasRecipientLabel = false;
         bool dateConflict = false;
         bool labeledDate = false;
         bool totalConflict = false;
@@ -267,7 +290,8 @@ namespace ReceiptOCR {
             }
             auto recipient = recipientLabel.Match(sourceLine);
             if (recipient->Success) {
-                String^ name = ReadRecipient(lines, index, recipient, %slipField);
+                hasRecipientLabel = true;
+                String^ name = ReadRecipient(lines, index + 1, recipient->Groups["name"]->Value, %slipField);
                 if (name != nullptr) {
                     recipientConflict |= recipientName != nullptr && recipientName != name;
                     recipientName = name;
@@ -281,6 +305,8 @@ namespace ReceiptOCR {
                 labeledDate = true;
             }
             DateTime date;
+            // The date field has no time. A damaged K+ clock must not hide a clear calendar date.
+            if (kPlusSlip) dateText = slipClock.Replace(dateText, "");
             if (TryReceiptDate(dateText, date) && (hasDateLabel || !labeledDate)) {
                 dateConflict |= result->PurchaseDate.HasValue && result->PurchaseDate.Value != date;
                 result->PurchaseDate = date;
@@ -313,6 +339,8 @@ namespace ReceiptOCR {
             totalConflict |= result->Total.HasValue && result->Total.Value != amount;
             result->Total = amount;
         }
+        if (kPlusSlip && !hasRecipientLabel && !multipleKPlusAccounts && afterKPlusAccount >= 0)
+            recipientName = ReadRecipient(lines, afterKPlusAccount, String::Empty, %slipField);
         if (transferSlip) result->StoreName = recipientConflict ? nullptr : recipientName;
         else if (storeConflict) result->StoreName = nullptr;
         if (dateConflict) result->PurchaseDate = Nullable<DateTime>();
