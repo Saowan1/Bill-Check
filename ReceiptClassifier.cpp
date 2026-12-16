@@ -35,7 +35,7 @@ namespace ReceiptOCR {
             gcnew array<String^>{"เสื้อผ้า", "รองเท้า", "เครื่องสำอาง", "clothing", "shoes", "cosmetics"},
             gcnew array<String^>{"ค่าไฟฟ้า", "ค่าน้ำประปา", "ค่าอินเทอร์เน็ต", "electricity", "water bill", "internet bill"},
             gcnew array<String^>{"ค่าเล่าเรียน", "ค่าเทอม", "โรงเรียน", "มหาวิทยาลัย", "tuition", "school", "university"},
-            gcnew array<String^>{"โรงภาพยนตร์", "คอนเสิร์ต", "สวนสนุก", "cinema", "concert", "amusement park"}
+            gcnew array<String^>{"โรงภาพยนตร์", "คอนเสิร์ต", "สวนสนุก", "cinema", "concert", "amusement park", "major cineplex"}
         };
 
         int highest = 0;

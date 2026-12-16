@@ -114,10 +114,11 @@ namespace ReceiptOCR {
             }
         }
 
-        String^ NormalizeDigits(String^ text) {
+        String^ NormalizeForParsing(String^ text) {
             for (int digit = 0; digit < 10; ++digit)
                 text = text->Replace((wchar_t)(L'๐' + digit), (wchar_t)(L'0' + digit));
-            return text;
+            // Tesseract can emit sara am as nikhahit followed by sara aa.
+            return text->Replace("\u0E4D\u0E32", "\u0E33");
         }
 
         bool TryAmount(String^ text, Decimal% amount) {
@@ -133,15 +134,57 @@ namespace ReceiptOCR {
                 "^(?:(?<year>[0-9]{4})-(?<month>[0-9]{1,2})-(?<day>[0-9]{1,2})|"
                 "(?<day>[0-9]{1,2})[/.\\-](?<month>[0-9]{1,2})[/.\\-](?<year>[0-9]{4}))"
                 "(?:[ T]+[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?$");
-            if (!match->Success) return false;
+            String^ month;
+            if (match->Success) {
+                month = match->Groups["month"]->Value->PadLeft(2, L'0');
+            } else {
+                match = Regex::Match(text,
+                    "^(?<day>[0-9]{1,2})\\s+(?<thaiMonth>[ก-ฮ][ิี]?\\s*\\.?\\s*[ก-ฮ]\\.?)\\s+"
+                    "(?:(?:พ\\.?\\s*ศ\\.?)\\s*)?(?<year>[0-9]{4}|[0-9]{2})"
+                    "(?:\\s+(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?\\s*(?:น\\.?)?)?$");
+                if (!match->Success) return false;
+                array<String^>^ months = {"มค", "กพ", "มีค", "เมย", "พค", "มิย", "กค", "สค", "กย", "ตค", "พย", "ธค"};
+                String^ abbreviation = Regex::Replace(match->Groups["thaiMonth"]->Value, "[.\\s]", "");
+                int monthNumber = Array::IndexOf<String^>(months, abbreviation) + 1;
+                if (monthNumber == 0) return false;
+                month = monthNumber.ToString("D2", CultureInfo::InvariantCulture);
+            }
 
             int year = Int32::Parse(match->Groups["year"]->Value, CultureInfo::InvariantCulture);
+            // A two-digit year after a Thai month abbreviation denotes 25xx B.E.
+            if (match->Groups["year"]->Value->Length == 2) year += 2500;
             if (year >= 2400 && year <= 2699) year -= 543;
-            String^ iso = year.ToString("D4", CultureInfo::InvariantCulture) + "-" +
-                match->Groups["month"]->Value->PadLeft(2, L'0') + "-" +
+            String^ iso = year.ToString("D4", CultureInfo::InvariantCulture) + "-" + month + "-" +
                 match->Groups["day"]->Value->PadLeft(2, L'0');
             return DateTime::TryParseExact(iso, "yyyy-MM-dd", CultureInfo::InvariantCulture,
                 DateTimeStyles::AssumeLocal, date);
+        }
+
+        bool IsRecipientNameLine(String^ line, Regex^ slipField) {
+            String^ normalized = NormalizeForParsing(line);
+            DateTime parsedDate;
+            Decimal parsedAmount;
+            return !slipField->IsMatch(normalized) && !TryReceiptDate(normalized, parsedDate) &&
+                !TryAmount(normalized, parsedAmount) &&
+                Regex::IsMatch(line, "[\\p{L}]") &&
+                Regex::IsMatch(line, "^[\\p{L}\\p{M}\\p{N} .'’&(),-]+$") &&
+                !Regex::IsMatch(normalized, "[0-9]{4,}|[xX]{2,}\\s*[-0-9]");
+        }
+
+        String^ ReadRecipient(array<String^>^ lines, int index, Match^ label, Regex^ slipField) {
+            String^ name = label->Groups["name"]->Value->Trim();
+            if (name->Length == 0 && index + 1 < lines->Length)
+                name = lines[++index]->Trim();
+            if (!IsRecipientNameLine(name, slipField)) return nullptr;
+
+            // Join consecutive name lines until the next section or account details.
+            auto fullName = gcnew StringBuilder(name);
+            for (++index; index < lines->Length; ++index) {
+                String^ continuation = lines[index]->Trim();
+                if (!IsRecipientNameLine(continuation, slipField)) break;
+                fullName->Append(" ")->Append(continuation);
+            }
+            return Regex::Replace(fullName->ToString(), "\\s+", " ");
         }
     }
 
@@ -169,22 +212,66 @@ namespace ReceiptOCR {
             StringSplitOptions::RemoveEmptyEntries);
         auto options = RegexOptions::IgnoreCase | RegexOptions::CultureInvariant;
         Regex storeLabel("^(?:ชื่อร้าน(?:ค้า)?|ร้านค้า|store(?: name)?|merchant(?: name)?)\\s*[:：]\\s*(.+)$", options);
-        Regex dateLabel("^(?:วันที่(?:ซื้อ)?|วัน/เดือน/ปี|(?:purchase |receipt )?date)\\s*[:：]?\\s*", options);
+        Regex dateLabel("^(?:วันที่(?:ทำรายการ|โอน|ซื้อ)?|วัน/เดือน/ปี|(?:purchase |receipt )?date)\\s*[:：]?\\s*", options);
         Regex netLabel("^(?:ยอด\\s*(?:รวม\\s*)?สุทธิ|รวม\\s*สุทธิ|ยอดชำระ|จำนวนเงินที่ต้องชำระ|grand total|net total|amount due|total due)\\s*[:：]?\\s*", options);
         Regex totalLabel("^(?:ยอดรวม(?:ทั้งสิ้น|เงิน)?|รวม(?:เป็นเงิน|เงิน|ทั้งสิ้น)?|total(?: amount)?)\\s*[:：]?\\s*", options);
+        Regex recipientLabel("^ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?(?:\\s*[:：]\\s*|\\s+|$)(?<name>.*)$", options);
+        Regex slipHeading("^(?:ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?|ผู้\\s*โอน(?:\\s*เงิน)?)(?=\\s|[:：]|$)|"
+            "^(?:สลิปโอนเงิน|โอนเงินสำเร็จ|โอนสำเร็จ)", options);
+        Regex transferAmount("^(?:จำนวน(?:\\s*เงิน(?:\\s*โอน)?)?|ยอด\\s*โอน)(?=\\s|[:：฿0-9]|$)\\s*[:：]?\\s*", options);
+        String^ bankPattern = "^(?:ธนาคาร\\s*[ก-ฮ]|ธ\\s*\\.\\s*(?:กสิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี(?:อยุธยา)?|"
+            "ออมสิน|อาคารสงเคราะห์|ทหารไทยธนชาต|ทีเอ็มบีธนชาต|ทิสโก้|ยูโอบี|ไทยเครดิต|เกียรตินาคินภัทร|ก\\.\\s*ส\\.?)(?=$|[\\s(:：]))";
+        Regex bankLine(bankPattern, options);
+        Regex slipField("^(?:ผู้\\s*(?:รับ|โอน)|จำนวน|ยอด|ค่าธรรมเนียม|ค่าบริการ|(?:เลข(?:ที่)?\\s*)?(?:อ้างอิง|รายการ|ธุรกรรม|บัญชี)|"
+            "บัญชี|ธนาคาร|พร้อมเพย์|สแกน|หมายเหตุ|บันทึกช่วยจำ|วันที่|เวลา)|"
+            "^(?:amount|fee|reference|account|transaction|bank|sender|recipient|date|time|note)\\b|" + bankPattern, options);
+
+        bool transferSlip = false;
+        bool previousWasBank = false;
+        bool hasReceiptLabel = false;
+        int afterBankArrow = -1;
+        for (int index = 0; index < lines->Length; ++index) {
+            String^ line = NormalizeForParsing(lines[index]->Trim());
+            if (slipHeading.IsMatch(line)) {
+                transferSlip = true;
+                break;
+            }
+            if (line->Length == 0) continue;
+            if (afterBankArrow < 0 && previousWasBank && line == "↓") afterBankArrow = index + 1;
+            previousWasBank = bankLine.IsMatch(line);
+            hasReceiptLabel |= storeLabel.IsMatch(line) || netLabel.IsMatch(line);
+        }
+        int firstAmountLine = 0;
+        if (!transferSlip && afterBankArrow >= 0 && !hasReceiptLabel) {
+            // Only consider amounts in the transfer section below the arrow.
+            transferSlip = true;
+            firstAmountLine = afterBankArrow;
+        }
+
         bool storeConflict = false;
+        String^ recipientName = nullptr;
+        bool recipientConflict = false;
         bool dateConflict = false;
         bool labeledDate = false;
         bool totalConflict = false;
         int totalPriority = 0;
 
         for (int index = 0; index < lines->Length; ++index) {
-            String^ line = NormalizeDigits(lines[index]->Trim());
-            auto store = storeLabel.Match(lines[index]->Trim());
+            String^ sourceLine = lines[index]->Trim();
+            String^ line = NormalizeForParsing(sourceLine);
+            auto store = storeLabel.Match(sourceLine);
             if (store->Success) {
                 String^ name = store->Groups[1]->Value->Trim();
                 storeConflict |= result->StoreName != nullptr && result->StoreName != name;
                 result->StoreName = name;
+            }
+            auto recipient = recipientLabel.Match(sourceLine);
+            if (recipient->Success) {
+                String^ name = ReadRecipient(lines, index, recipient, %slipField);
+                if (name != nullptr) {
+                    recipientConflict |= recipientName != nullptr && recipientName != name;
+                    recipientName = name;
+                }
             }
             String^ dateText = dateLabel.Replace(line, "", 1);
             bool hasDateLabel = dateText != line;
@@ -199,9 +286,10 @@ namespace ReceiptOCR {
                 result->PurchaseDate = date;
             }
 
-            auto label = netLabel.Match(line);
+            if (index < firstAmountLine) continue;
+            auto label = transferSlip ? transferAmount.Match(line) : netLabel.Match(line);
             int priority = 3;
-            if (!label->Success) {
+            if (!transferSlip && !label->Success) {
                 label = totalLabel.Match(line);
                 priority = 2;
             }
@@ -211,7 +299,7 @@ namespace ReceiptOCR {
                 if (lines->Length != 1 || !Regex::IsMatch(line, "[.฿]|บาท|THB", options)) continue;
                 priority = 1;
             } else if (amountText->Length == 0 && index + 1 < lines->Length) {
-                amountText = NormalizeDigits(lines[index + 1]->Trim());
+                amountText = NormalizeForParsing(lines[index + 1]->Trim());
             }
 
             if (priority < totalPriority) continue;
@@ -225,7 +313,8 @@ namespace ReceiptOCR {
             totalConflict |= result->Total.HasValue && result->Total.Value != amount;
             result->Total = amount;
         }
-        if (storeConflict) result->StoreName = nullptr;
+        if (transferSlip) result->StoreName = recipientConflict ? nullptr : recipientName;
+        else if (storeConflict) result->StoreName = nullptr;
         if (dateConflict) result->PurchaseDate = Nullable<DateTime>();
         if (totalConflict) result->Total = Nullable<Decimal>();
         return result;
