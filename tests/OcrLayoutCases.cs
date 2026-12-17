@@ -95,6 +95,59 @@ class Check {
         Console.WriteLine("Bill payment: " + bill.StoreName + " / " + bill.PurchaseDate + " / " + bill.Total);
     }
 
+    static void VerifyScbRecipient() {
+        const string date = "17 ธ.ค. 2569 - 13:35";
+        const string sender = "จาก                       @ ผู้โอนทดสอบ";
+        const string destination = "ไปยัง                     0 นาย ผู้รับตัวอย่าง";
+        const string footer = "ผู้รับเงินสามารถสแกนคิวอาร์โค้ดนี้เพื่อ eae\nตรวจสอบสถานะการโอนเงิน";
+        string raw = "@ โอนเงินสําเร็จ\n" + date + "\nรหัสอ้างอิง: DEMO123\n"
+            + sender + "\nXXX-XXX000-0\n" + destination + "\nXXX-XXXX-0000\nจํานวนเงิน 1.00\n" + footer;
+        var parsed = OcrService.Parse(raw);
+        if (parsed.StoreName != "นาย ผู้รับตัวอย่าง" || parsed.PurchaseDate != new DateTime(2026, 12, 17) ||
+            parsed.Total != 1m || parsed.RawText != raw)
+            throw new Exception("SCB fields: " + parsed.StoreName + " / " + parsed.PurchaseDate + " / " + parsed.Total);
+        Console.WriteLine("SCB destination: " + parsed.StoreName + " / " +
+            parsed.PurchaseDate.Value.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + " / " + parsed.Total);
+
+        var missing = OcrService.Parse(raw.Replace(destination, "ไปยัง").Replace(footer,
+            "ผู้รับ เงิน สามารถสแกนคิวอาร์โค้ดนี้เพื่อ eae\nตรวจสอบสถานะการโอนเงิน"));
+        if (missing.StoreName != null || missing.PurchaseDate != parsed.PurchaseDate || missing.Total != parsed.Total)
+            throw new Exception("SCB QR instructions or account used as recipient: " + missing.StoreName);
+        if (OcrService.Parse(raw.Replace(sender, "ข้อความทั่วไป")).StoreName != null ||
+            OcrService.Parse(raw.Replace("@ โอนเงินสําเร็จ", "ข้อความทั่วไป")).StoreName != null)
+            throw new Exception("SCB destination used without completed-transfer sender context");
+        var nameStartingWithSamart = OcrService.Parse(raw.Replace(destination, "ผู้รับเงิน: สามารถ ทดสอบ"));
+        if (nameStartingWithSamart.StoreName != "สามารถ ทดสอบ")
+            throw new Exception("Real recipient beginning with สามารถ was rejected");
+        Console.WriteLine("SCB Parse: missing name stays blank, QR footer ignored, real recipient remains valid");
+    }
+
+    static void VerifyScbRecipientFromImage(bool hasRecipient) {
+        string path = Path.Combine(Path.GetTempPath(), "scb-layout-" + Guid.NewGuid() + ".png");
+        try {
+            using (var bmp = new Bitmap(1060, 840))
+            using (var g = Graphics.FromImage(bmp))
+            using (var font = new Font("Leelawadee UI", 42, GraphicsUnit.Pixel)) {
+                g.Clear(Color.White);
+                var rows = new [] { "@ โอนเงินสำเร็จ", "17 ธ.ค. 2569 - 13:35", "รหัสอ้างอิง: DEMO123",
+                    "จาก: ผู้โอนทดสอบ", "XXX-XXX000-0", hasRecipient ? "ไปยัง: ร้านตัวอย่าง" : "ไปยัง:",
+                    "XXX-XXXX-0000", "จำนวนเงิน 1.00 บาท",
+                    "ผู้รับ เงิน สามารถสแกนคิวอาร์โค้ดนี้เพื่อ", "ตรวจสอบสถานะการโอนเงิน" };
+                for (int i = 0; i < rows.Length; i++)
+                    g.DrawString(rows[i], font, Brushes.Black, 28, 15 + 76 * i);
+                bmp.Save(path);
+            }
+            var result = OcrService.ReadPng(path);
+            if (result.StoreName != (hasRecipient ? "ร้านตัวอย่าง" : null) ||
+                result.PurchaseDate != new DateTime(2026, 12, 17) || result.Total != 1m ||
+                !System.Text.RegularExpressions.Regex.IsMatch(result.RawText, @"QR|สแกน|คิวอาร์"))
+                throw new Exception("SCB image fields: " + result.StoreName + " / " + result.PurchaseDate + " / " +
+                    result.Total + Environment.NewLine + result.RawText);
+            Console.WriteLine("SCB OCR image: recipient " + (hasRecipient ? result.StoreName : "blank") +
+                ", QR instructions present, date and amount preserved");
+        } finally { File.Delete(path); }
+    }
+
     static void VerifyMakeSlip(bool conflict, bool omitAmount, bool senderOnly = false, bool separateSenderLabel = false) {
         string path = Path.Combine(Path.GetTempPath(), "make-layout-" + Guid.NewGuid() + ".png");
         try {
@@ -155,6 +208,9 @@ class Check {
         }
         VerifySlipClassification();
         VerifyBillPayment();
+        VerifyScbRecipient();
+        VerifyScbRecipientFromImage(true);
+        VerifyScbRecipientFromImage(false);
         VerifyMakeSlip(false, false);
         VerifyMakeSlip(true, false);
         VerifyMakeSlip(false, true);
