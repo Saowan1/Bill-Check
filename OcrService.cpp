@@ -481,6 +481,52 @@ namespace ReceiptOCR {
         }
     }
 
+    SlipClassification OcrResult::SlipStatus::get() {
+        if (String::IsNullOrWhiteSpace(RawText)) return SlipClassification::NotSlip;
+
+        auto options = RegexOptions::IgnoreCase | RegexOptions::CultureInvariant;
+        Regex excludedHeading(R"(^[.*|\s]*(?:รายการเดินบัญชี|ใบแจ้งยอดบัญชี|สมุดบัญชี|บัตรประจำตัวประชาชน|bank statement\b|account statement\b|identity card\b|โอน\s*เงิน\s*ไม่\s*สำเร็จ|จ่าย\s*บิล\s*ไม่\s*สำเร็จ|ชำระ\s*เงิน\s*ไม่\s*สำเร็จ|รอ\s*ชำระ\s*เงิน|transfer failed\b|payment pending\b))", options);
+        Regex paymentHeading(R"(^[.*|✓\s]*(?:โอน\s*(?:เงิน\s*)?สำเร็จ|จ่าย\s*บิล\s*สำเร็จ|[ชซ]ำระ\s*เงิน\s*สำเร็จ|(?:transfer|payment)\s+(?:successful|completed)\b))", options);
+        Regex transferText(R"(^[.*|\s]*(?:สลิปโอนเงิน|โอนเงิน)(?=\s|[:：]|$)|^ยอด\s*โอน(?=\s|[:：฿0-9]|$))", options);
+        Regex bank(R"((?:กสิกรไทย|ธ\s*\.\s*[กค]สิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี|ทหารไทยธนชาต|ออมสิน)|(?<![a-z0-9])(?:k\s*\+|k\s*plus|kbank|scb|krungthai|krungsri|bbl|ttb|promptpay)(?![a-z0-9])|พร้อมเพย์)", options);
+        Regex makeBrand(R"((?<![a-z0-9])make(?![a-z0-9]))", options);
+        Regex paymentAmount(R"(^(?:จำนวนเงิน(?:\s*โอน)?|ยอด\s*โอน)(?=\s|[:：฿0-9]|$)|^จำนวน(?=\s*[:：]|\s+[฿0-9]|$))", options);
+        Regex reference(R"(^(?:เลข(?:ที่)?\s*(?:อ้างอิง|รายการ|ธุรกรรม)|(?:transaction\s+)?reference\b)(?=\s|[:：0-9]|$))", options);
+        Regex recipientLabel(R"(^(?:ผู้\s*รับ(?:\s*เงิน)?|ไป\s*ยัง|recipient\b)(?=\s|[:：]|$))", options);
+
+        bool hasPaymentHeading = false, hasTransferText = false, hasBank = false, hasMake = false;
+        bool hasAmountLabel = false, hasReference = false, hasRecipientLabel = false;
+        int lineNumber = 0;
+        for each (String^ rawLine in RawText->Split(gcnew array<wchar_t>{'\r', '\n', '\f'}, StringSplitOptions::RemoveEmptyEntries)) {
+            auto line = NormalizeForParsing(rawLine->Trim());
+            if (line->Length == 0) continue;
+            // Document titles and failure notices are evidence in the header, not quoted text in an item.
+            if (++lineNumber <= 8) {
+                if (excludedHeading.IsMatch(line)) return SlipClassification::NotSlip;
+                hasPaymentHeading |= paymentHeading.IsMatch(line);
+            }
+            hasTransferText |= transferText.IsMatch(line);
+            hasBank |= bank.IsMatch(line);
+            hasMake |= makeBrand.IsMatch(line);
+            hasAmountLabel |= paymentAmount.IsMatch(line);
+            hasReference |= reference.IsMatch(line);
+            hasRecipientLabel |= recipientLabel.IsMatch(line);
+        }
+
+        bool bankEvidence = hasBank || (hasMake && hasPaymentHeading);
+        bool clearTotal = Total.HasValue && Total.Value > Decimal::Zero && !TotalConflict;
+        bool clearDate = PurchaseDate.HasValue && PurchaseDate.Value != DateTime::MinValue && !DateConflict;
+        bool clearRecipient = !String::IsNullOrWhiteSpace(StoreName) && !NameConflict;
+        if (hasPaymentHeading && bankEvidence && clearTotal && clearDate && clearRecipient)
+            return SlipClassification::LikelySlip;
+
+        if ((hasPaymentHeading && (bankEvidence || hasAmountLabel || clearTotal || hasReference || hasRecipientLabel)) ||
+            (hasTransferText && bankEvidence && (hasAmountLabel || clearTotal) && (hasReference || hasRecipientLabel)))
+            return SlipClassification::NeedsReview;
+
+        return SlipClassification::NotSlip;
+    }
+
     OcrResult^ OcrService::ReadPng(String^ imagePath) {
         if (!String::Equals(Path::GetExtension(imagePath), ".png", StringComparison::OrdinalIgnoreCase))
             throw gcnew ArgumentException("OCR รองรับเฉพาะ PNG ที่ได้รับจากหน้าเพิ่มใบเสร็จ");
