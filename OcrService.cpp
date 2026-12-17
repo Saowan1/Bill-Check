@@ -162,6 +162,14 @@ namespace ReceiptOCR {
                 DateTimeStyles::AssumeLocal, date);
         }
 
+        bool IsQrInstruction(String^ text) {
+            // TSV text may put spaces between individual Thai glyphs, including vowel marks.
+            auto compact = NormalizeForParsing(Regex::Replace(text, "\\s+", ""));
+            return Regex::IsMatch(compact,
+                "^(?:(?:ผู้รับ(?:เงิน)?|เงิน)?(?:สามารถ)?สแกน(?:คิวอาร์|qr)|ตรวจสอบสถานะการโอน(?:เงิน)?)",
+                RegexOptions::IgnoreCase | RegexOptions::CultureInvariant);
+        }
+
         bool IsRecipientNameLine(String^ line, Regex^ slipField) {
             String^ normalized = NormalizeForParsing(line);
             DateTime parsedDate;
@@ -170,7 +178,7 @@ namespace ReceiptOCR {
                 !TryAmount(normalized, parsedAmount) &&
                 Regex::IsMatch(line, "[\\p{L}]") &&
                 Regex::IsMatch(line, "^[\\p{L}\\p{M}\\p{N} .'’&(),-]+$") &&
-                !Regex::IsMatch(normalized, "[0-9]{4,}|[xX]{2,}\\s*[-0-9]");
+                !Regex::IsMatch(normalized, "[0-9]{4,}|[xX]{2,}\\s*[-0-9]") && !IsQrInstruction(line);
         }
 
         String^ ReadRecipient(array<String^>^ lines, int nextLine, String^ inlineName, Regex^ slipField,
@@ -280,7 +288,7 @@ namespace ReceiptOCR {
                 auto text = Regex::Replace(line->Text, "\u0E4D\\s*\u0E32", "\u0E33");
                 auto match = label.Match(NormalizeForParsing(text));
                 if (!match->Success) continue;
-                if (match->Groups["name"]->Success) {
+                if (match->Groups["name"]->Success && !IsQrInstruction(text)) {
                     if (match->Groups["name"]->Value->StartsWith("ผู้รับ")) transfer = true;
                     else receipt = true;
                 }
@@ -299,7 +307,7 @@ namespace ReceiptOCR {
                     DateTime parsed;
                     if (value == nullptr || !TryReceiptDate(NormalizeForParsing(value), parsed)) dateUnclear = true;
                     else { dateUnclear |= date.HasValue && date.Value != parsed; date = parsed; }
-                } else {
+                } else if (!IsQrInstruction(text)) {
                     if (value == nullptr || !IsRecipientNameLine(value, %otherField) || label.IsMatch(value)) nameUnclear = true;
                     else { nameUnclear |= name != nullptr && name != value; name = value; }
                 }
@@ -581,8 +589,11 @@ namespace ReceiptOCR {
         Regex slipHeading("^(?:ผู้\\s*รับ(?:\\s*(?:เงิน|โอน))?|ผู้\\s*โอน(?:\\s*เงิน)?)(?=\\s|[:：]|$)|"
             "^(?:สลิปโอนเงิน|โอนเงินสำเร็จ|โอนสำเร็จ)", options);
         Regex billHeading("^[.*|\\s]*จ่าย\\s*บิล\\s*สำเร็จ(?=$|[\\s:：])", options);
-        Regex billDestination("^ไป\\s*ยัง(?:\\s*[:：]\\s*|\\s+|$)(?<name>.*)$", options);
+        Regex completedTransfer("^[.*|@✓\\s]*โอน\\s*(?:เงิน\\s*)?สำเร็จ(?=$|[\\s:：])", options);
+        Regex senderLabel("^จาก(?=\\s|[:：]|$)", options);
+        Regex destinationLabel("^ไป\\s*ยัง(?:\\s*[:：]\\s*|\\s+|$)(?<name>.*)$", options);
         Regex billIcon("^๒\\s+(?=SCB\\s)", options);
+        Regex transferIcon("^[0๐]\\s+(?=\\p{L})");
         Regex transferAmount("^(?:จำนวน(?:\\s*เงิน(?:\\s*โอน)?)?|ยอด\\s*โอน)(?=\\s|[:：฿0-9]|$)\\s*[:：]?\\s*", options);
         String^ bankPattern = "^(?:ธนาคาร\\s*[ก-ฮ]|ธ\\s*\\.\\s*(?:กสิกรไทย|ไทยพาณิชย์|กรุงไทย|กรุงเทพ|กรุงศรี(?:อยุธยา)?|"
             "ออมสิน|อาคารสงเคราะห์|ทหารไทยธนชาต|ทีเอ็มบีธนชาต|ทิสโก้|ยูโอบี|ไทยเครดิต|เกียรตินาคินภัทร|ก\\.\\s*ส\\.?)(?=$|[\\s(:：]))";
@@ -608,7 +619,10 @@ namespace ReceiptOCR {
 
         bool transferSlip = false;
         bool hasBillHeading = false;
-        bool hasBillDestination = false;
+        bool hasDestinationLabel = false;
+        bool hasCompletedTransfer = false;
+        bool hasDestinationAfterSender = false;
+        int senderLine = -1;
         bool previousWasBank = false;
         bool previousWasKPlusBank = false;
         bool hasReceiptLabel = false;
@@ -621,9 +635,14 @@ namespace ReceiptOCR {
         for (int index = 0; index < lines->Length; ++index) {
             String^ line = NormalizeForParsing(lines[index]->Trim());
             if (line->Length == 0) continue;
-            transferSlip |= slipHeading.IsMatch(line);
+            transferSlip |= slipHeading.IsMatch(line) && !IsQrInstruction(line);
             hasBillHeading |= billHeading.IsMatch(line);
-            hasBillDestination |= billDestination.IsMatch(line);
+            hasCompletedTransfer |= completedTransfer.IsMatch(line);
+            if (senderLine < 0 && senderLabel.IsMatch(line)) senderLine = index;
+            if (destinationLabel.IsMatch(line)) {
+                hasDestinationLabel = true;
+                hasDestinationAfterSender |= senderLine >= 0;
+            }
             if (afterBankArrow < 0 && previousWasBank && line == "↓") afterBankArrow = index + 1;
             if (previousWasKPlusBank && kPlusAccount.IsMatch(line)) {
                 multipleKPlusAccounts |= afterKPlusAccount >= 0;
@@ -637,8 +656,9 @@ namespace ReceiptOCR {
             hasKPlusBrand |= kPlusBrand.IsMatch(line);
         }
 
-        bool billPayment = hasBillHeading && hasBillDestination && !hasReceiptLabel;
-        transferSlip |= billPayment;
+        bool billPayment = hasBillHeading && hasDestinationLabel && !hasReceiptLabel;
+        bool transferWithDestination = hasCompletedTransfer && hasDestinationAfterSender && !hasReceiptLabel;
+        transferSlip |= billPayment || transferWithDestination;
         int firstAmountLine = 0;
         bool kPlusSlip = hasKPlusBrand && !hasReceiptLabel &&
             (hasPaymentHeading || (hasMisreadPaymentHeading && afterKPlusAccount >= 0));
@@ -671,16 +691,18 @@ namespace ReceiptOCR {
                 result->StoreName = name;
             }
             auto recipient = recipientLabel.Match(sourceLine);
-            auto destination = billPayment ? billDestination.Match(sourceLine) : Match::Empty;
+            auto destination = (billPayment || (transferWithDestination && index > senderLine))
+                ? destinationLabel.Match(sourceLine) : Match::Empty;
             if (destination->Success) {
                 // A digit in this position can be the destination icon read as text.
-                String^ name = ReadRecipient(lines, index + 1, destination->Groups["name"]->Value, %slipField, %billIcon);
+                Regex^ icon = billPayment ? %billIcon : %transferIcon;
+                String^ name = ReadRecipient(lines, index + 1, destination->Groups["name"]->Value, %slipField, icon);
                 if (name != nullptr) {
                     recipientConflict |= recipientName != nullptr && recipientName != name;
                     recipientName = name;
                 }
             }
-            if (recipient->Success) {
+            if (recipient->Success && !IsQrInstruction(sourceLine)) {
                 hasRecipientLabel = true;
                 String^ name = ReadRecipient(lines, index + 1, recipient->Groups["name"]->Value, %slipField);
                 if (name != nullptr) {
